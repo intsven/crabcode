@@ -186,6 +186,31 @@ very same binary repoints the alias and copies nothing.
 - Two builds inside the same minute get different names
   (`crabcode-unii-<stamp>-2.exe`); the older one is never touched.
 
+### Keeping CrabCode-Unii in step with crabcode
+
+The Unii repo (`git@github.com:intsven/CrabCode-Unii.git`, the `unii` remote)
+is crabcode plus the Unii memory: its `main` is the fork's `main` with the
+Unii commits on top. The fork is `git@github.com:intsven/crabcode.git`, the
+`fork` remote.
+
+```powershell
+sync-unii            # pull the fork's main into the Unii branch, and push
+sync-unii --publish  # the same, then build and publish a snapshot
+sync-unii --dryrun   # report what would happen, and change nothing
+```
+
+It is `C:\Users\PC\.bun\bin\sync-unii.cmd` (on PATH), and the script is
+`t\sync_unii.ps1`. It fetches the fork, merges `fork/main` into the local
+`main` (a real merge commit, so the history says where the fork's work
+entered), and pushes to the `unii` remote.
+
+- It refuses to run over uncommitted changes: the tree is checked first, and
+  a dirty tree stops it.
+- A conflict aborts the merge and leaves the tree exactly as it was. Nothing
+  is pushed in that case — resolve it by hand and run the script again.
+- Run it from the `crabcode` working copy, which is where the `fork` and
+  `unii` remotes are configured.
+
 ### `crabc`: the pinned copy
 
 ```powershell
