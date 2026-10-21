@@ -34,6 +34,8 @@ pub(crate) struct TurnRequest {
     pub(crate) cwd: String,
     pub(crate) provider_timeout: Option<ProviderTimeout>,
     pub(crate) turn_guidance: Option<String>,
+    /// The memory that keeps the chat: the view of it, and the tools.
+    pub(crate) unii: crate::config::configuration::UniiConfig,
 }
 
 #[cfg(test)]
@@ -58,6 +60,7 @@ mod tests {
             cwd: ".".into(),
             provider_timeout: Some(ProviderTimeout::Millis(0)),
             turn_guidance: turn_guidance.map(str::to_owned),
+            unii: crate::config::configuration::UniiConfig::default(),
         }
     }
 
@@ -108,10 +111,37 @@ mod tests {
 
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, MessageRole::System);
-        assert!(messages[0].content.starts_with("base prompt"));
+        // The memory's prompt comes first; crabcode's own prompt follows it.
+        assert!(messages[0].content.contains("base prompt"));
         assert!(messages[0].content.ends_with("\n\nresume unfinished work"));
         assert_eq!(messages[1], history[1]);
         assert_eq!(history, original);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_memory_prompt_comes_before_crabcode_s_own() {
+        let history = vec![Message::system("base prompt"), Message::user("new request")];
+        let mut messages = filter_messages_for_context(&history);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        request(None)
+            .prepare_messages(&mut messages, &sender, &CancellationToken::new())
+            .await;
+
+        assert!(messages[0].content.starts_with("You are Unii"));
+        assert!(messages[0].content.contains("base prompt"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_memory_prompt_is_left_out_when_it_is_off() {
+        let history = vec![Message::system("base prompt"), Message::user("new request")];
+        let mut messages = filter_messages_for_context(&history);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = request(None);
+        turn.unii.enabled = false;
+        turn.prepare_messages(&mut messages, &sender, &CancellationToken::new())
+            .await;
+
+        assert!(!messages[0].content.contains("You are Unii"));
     }
 
     #[test]
@@ -180,8 +210,51 @@ impl TurnRequest {
         sender: ChunkSender,
         cancel_token: CancellationToken,
     ) {
+        if self.unii.enabled {
+            tokio::spawn(self.run_unii(history.to_vec(), sender, cancel_token));
+            return;
+        }
         let messages = filter_messages_for_context(history);
         tokio::spawn(self.run(messages, sender, cancel_token));
+    }
+
+    /// A turn with the memory: the view of the whole chat, and the turn
+    /// itself, whole.
+    ///
+    /// The summaries are written in the background, by a model of its own; a
+    /// turn waits only for the ones the view shows.
+    async fn run_unii(
+        self,
+        history: Vec<Message>,
+        sender: ChunkSender,
+        cancel_token: CancellationToken,
+    ) {
+        let service = crate::session::unii::service();
+        let session = service.session(&self.session_id);
+
+        // The summaries, in the background.
+        let (provider, model) = self
+            .unii
+            .compactor_model()
+            .unwrap_or_else(|| (self.provider_name.clone(), self.model.clone()));
+        let background = session.clone();
+        let cancel = cancel_token.clone();
+        tokio::spawn(async move {
+            crate::session::unii::compact(&background, provider, model, cancel).await;
+        });
+
+        // The view, and the turn.
+        let messages =
+            match crate::session::unii::context_for(&session, &history, crate::session::unii::TAIL)
+                .await
+            {
+                Some(context) => context.messages,
+                // The summaries are not written: the turn goes with what the
+                // session has. Nothing is lost; the next turn has the view.
+                None => filter_messages_for_context(&history),
+            };
+
+        self.run(messages, sender, cancel_token).await;
     }
 
     async fn run(
@@ -284,6 +357,15 @@ impl TurnRequest {
                 if crate::prompt::refresh_skill_guidance(&mut message.content, store.all()) {
                     message.token_count = None;
                 }
+            }
+        }
+        if self.unii.enabled {
+            // The agent's prompt comes first; crabcode's own prompt and the
+            // user's instructions follow it.
+            let unii = crate::session::unii::prompt::master(self.unii.search);
+            if let Some(message) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                message.content = format!("{unii}\n\n{}", message.content);
+                message.token_count = None;
             }
         }
         apply_turn_guidance(messages, self.turn_guidance.as_deref());

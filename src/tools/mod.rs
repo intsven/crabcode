@@ -20,6 +20,7 @@ pub mod skill;
 pub mod task;
 pub mod terminal_session;
 pub mod types;
+pub mod unii;
 pub mod update_plan;
 pub mod webfetch;
 pub mod websearch;
@@ -53,6 +54,7 @@ pub use terminal_session::{
     TerminalSessionTool,
 };
 pub use types::{ParameterSchema, ParameterType, Tool, ToolError, ToolResult};
+pub use unii::{DateTool, SearchTool, ZoomTool};
 pub use update_plan::UpdatePlanTool;
 pub use webfetch::WebfetchTool;
 pub use websearch::WebsearchTool;

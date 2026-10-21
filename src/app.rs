@@ -986,6 +986,8 @@ pub struct App {
     pending_editor_suspend: Option<String>,
     pub websearch: crate::config::configuration::WebsearchConfig,
     compaction: crate::config::configuration::CompactionConfig,
+    /// The memory that keeps the chat: the view of it, and the tools.
+    pub unii: crate::config::configuration::UniiConfig,
     pub mcp: crate::config::configuration::McpConfig,
     mcp_manager: Option<std::sync::Arc<tokio::sync::Mutex<crate::mcp::McpManager>>>,
     mcp_summary: crate::views::home::McpSummary,
@@ -1237,6 +1239,7 @@ impl App {
             pending_editor_suspend: None,
             websearch: crate::config::configuration::WebsearchConfig::default(),
             compaction: crate::config::configuration::CompactionConfig::default(),
+            unii: crate::config::configuration::UniiConfig::default(),
             mcp: crate::config::configuration::McpConfig::default(),
             mcp_manager: None,
             mcp_summary: crate::views::home::McpSummary::default(),
@@ -1469,6 +1472,11 @@ impl App {
         self.editor = loaded_config.merged_config.editor.clone();
         self.websearch = loaded_config.merged_config.websearch.clone();
         self.compaction = loaded_config.merged_config.compaction.clone();
+        self.unii = loaded_config.merged_config.unii.clone();
+        // The memory is the service's business: it keeps the chats.
+        let service = crate::session::unii::service();
+        service.set_enabled(self.unii.enabled);
+        service.set_search(self.unii.search);
         self.mcp = mcp_config;
         self.config_raw_merged = loaded_config.raw_merged;
         self.skills_dirs = loaded_config.inventory.opencode_skills_dirs;
@@ -11258,6 +11266,10 @@ impl App {
         &self,
         pending_message: Option<&crate::session::types::Message>,
     ) -> bool {
+        // The memory keeps the whole chat: the view replaces the summary.
+        if self.unii.enabled {
+            return false;
+        }
         let (context_window, max_output_tokens) = self
             .discovery
             .as_ref()
@@ -11907,6 +11919,7 @@ impl App {
             cwd,
             provider_timeout,
             turn_guidance: turn_guidance.map(str::to_owned),
+            unii: self.unii.clone(),
         }
         .spawn(&self.chat_state.chat.messages, sender, cancel_token);
 
@@ -14015,6 +14028,7 @@ mod tests {
             pending_editor_suspend: None,
             websearch: crate::config::configuration::WebsearchConfig::default(),
             compaction: crate::config::configuration::CompactionConfig::default(),
+            unii: crate::config::configuration::UniiConfig::default(),
             mcp: crate::config::configuration::McpConfig::default(),
             mcp_manager: None,
             mcp_summary: crate::views::home::McpSummary::default(),

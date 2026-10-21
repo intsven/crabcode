@@ -49,6 +49,39 @@
         }
       ]
     },
+    "UniiConfigFile": {
+      "additionalProperties": false,
+      "description": "The Unii memory: a chat that never ends. Every message is kept, and the model sees a view of the whole chat built from a binary tree of summaries. On by default.",
+      "properties": {
+        "compactor": {
+          "description": "The model that writes the summaries, as \"provider/model\". The chat's own model is used when this is unset.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the memory replaces the model's context.",
+          "type": "boolean"
+        },
+        "jobs": {
+          "default": 4,
+          "description": "How many summaries are written at once.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "search": {
+          "default": false,
+          "description": "The search tool. Off by default: zoom is the way into the memory.",
+          "type": "boolean"
+        },
+        "view": {
+          "default": 128000,
+          "description": "How many bytes the view holds before it merges to half.",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "ImageOpenWith": {
       "anyOf": [
         {
@@ -574,6 +607,9 @@
         "string",
         "null"
       ]
+    },
+    "unii": {
+      "$ref": "#/$defs/UniiConfigFile"
     },
     "tui": {
       "description": "Crabcode terminal UI settings. compactMode takes precedence over the saved /compact-mode preference.",

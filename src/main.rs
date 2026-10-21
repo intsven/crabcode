@@ -497,6 +497,12 @@ async fn run_print_mode(
     let websearch_config = loaded_config.merged_config.websearch.clone();
     let mcp_config = loaded_config.merged_config.mcp.clone();
     let compaction_config = loaded_config.merged_config.compaction.clone();
+    // The memory is for a chat that goes on; a print-mode run is one turn.
+    {
+        let service = crate::session::unii::service();
+        service.set_enabled(false);
+        service.set_search(loaded_config.merged_config.unii.search);
+    }
     let agent_max_steps = agent_registry
         .get(&agent_mode)
         .and_then(|agent| agent.max_steps);

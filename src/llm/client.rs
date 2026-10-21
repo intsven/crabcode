@@ -53,6 +53,58 @@ struct ProviderRequestConfig {
     prune_tool_outputs: bool,
 }
 
+/// The Unii compactor: one summary of one message, or one merge of two
+/// lines, written by a model of its own.
+///
+/// The call is a call like a turn, with the Unii system prompt, no tools,
+/// and the compactor's own view (the tree up to the node) as context.
+pub async fn compact_for_unii(
+    provider_name: String,
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+    cancel_token: CancellationToken,
+) -> Result<String, DynError> {
+    if cancel_token.is_cancelled() {
+        return Err(anyhow::anyhow!("Unii compaction cancelled by user").into());
+    }
+
+    let (warning_sender, _warning_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let request_config =
+        prepare_request_config(&provider_name, model, None, false, &warning_sender).await?;
+    let messages = vec![
+        AisdkMessage::system(system_prompt),
+        AisdkMessage::user(user_prompt),
+    ];
+    let mut response = stream_provider_request(
+        &request_config,
+        messages,
+        Vec::new(),
+        None,
+        Some(cancel_token.clone()),
+    )
+    .await?;
+
+    let mut summary = String::new();
+    let mut usage = crate::aisdk::chunk::TokenUsage::default();
+    loop {
+        let chunk = tokio::select! {
+            _ = cancel_token.cancelled() => {
+                return Err(anyhow::anyhow!("Unii compaction cancelled by user").into());
+            }
+            chunk = response.stream.next() => chunk,
+        };
+
+        let Some(chunk) = chunk else {
+            break;
+        };
+
+        apply_compaction_stream_chunk(&mut summary, &mut usage, chunk)?;
+    }
+
+    Ok(summary.trim().to_string())
+}
+
 fn messages_have_user_audio(messages: &[crate::session::types::Message]) -> bool {
     messages.iter().any(|message| {
         message.role == crate::session::types::MessageRole::User

@@ -50,6 +50,7 @@ impl PermissionAction {
     pub fn from_tool_id(tool_id: &str) -> Self {
         match tool_id {
             "read" | "view_image" => Self::Read,
+            "zoom" | "date" | "search" => Self::Read,
             "write" | "write_files" => Self::Write,
             "edit" | "apply_patch" => Self::Edit,
             "list" => Self::List,

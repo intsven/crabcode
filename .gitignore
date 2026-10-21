@@ -20,3 +20,6 @@ remote-client/dist/server/
 benchmark-reports/
 
 bridges/**/*.mjs
+
+# scratch: scripts, logs and harnesses
+/t/

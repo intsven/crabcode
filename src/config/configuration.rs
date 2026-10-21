@@ -526,6 +526,52 @@ impl McpServerConfig {
 
 pub type McpConfig = BTreeMap<String, McpServerConfig>;
 
+/// The Unii memory: the chat that never ends.
+///
+/// The memory keeps every message of a session and shows the model a view of
+/// the whole chat, so nothing is thrown away when a chat grows long. The
+/// tools (`zoom`, `date`, `search`) are the way back into the details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniiConfig {
+    /// Whether the memory replaces the model's context.
+    pub enabled: bool,
+    /// The model that writes the summaries, as `provider/model`. The chat's
+    /// own model is used when this is unset.
+    pub compactor: Option<String>,
+    /// The most bytes a view may hold before it merges to half.
+    pub view: usize,
+    /// How many summaries may run at once.
+    pub jobs: usize,
+    /// Whether the search tool is there.
+    pub search: bool,
+}
+
+impl Default for UniiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            compactor: None,
+            view: 128_000,
+            jobs: 4,
+            search: false,
+        }
+    }
+}
+
+impl UniiConfig {
+    /// The model that writes the summaries, as a provider and a model.
+    pub fn compactor_model(&self) -> Option<(String, String)> {
+        let reference = self.compactor.as_ref()?;
+        let (provider, model) = reference.split_once('/')?;
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        Some((provider.to_string(), model.to_string()))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CompactionConfig {
     #[default]
@@ -626,6 +672,7 @@ pub struct MergedConfig {
     pub instructions: Vec<String>,
     pub tools: HashMap<String, bool>,
     pub compaction: CompactionConfig,
+    pub unii: UniiConfig,
     pub watcher: WatcherConfig,
     pub formatter: HashMap<String, FormatterConfig>,
 }
@@ -1211,6 +1258,7 @@ fn crabcode_allowed_keys() -> BTreeSet<&'static str> {
     out.insert("fileActions");
     out.insert("websearch");
     out.insert("tui");
+    out.insert("unii");
     out
 }
 
@@ -1571,6 +1619,7 @@ fn parse_merged_config(merged: &Value, diagnostics: &mut ConfigDiagnostics) -> M
         },
         _ => CompactionConfig::Enabled,
     };
+    out.unii = parse_unii(obj.get("unii"), diagnostics);
     out.watcher = match obj.get("watcher") {
         Some(Value::Bool(false)) => WatcherConfig::Disabled,
         Some(Value::Object(settings)) => WatcherConfig::Settings {
@@ -2194,6 +2243,44 @@ fn parse_agent_steps(
     }
 
     out
+}
+
+fn parse_unii(value: Option<&Value>, diagnostics: &mut ConfigDiagnostics) -> UniiConfig {
+    let mut config = UniiConfig::default();
+    let Some(Value::Object(settings)) = value else {
+        return config;
+    };
+
+    if let Some(enabled) = settings.get("enabled").and_then(Value::as_bool) {
+        config.enabled = enabled;
+    }
+    if let Some(Value::String(compactor)) = settings.get("compactor") {
+        let compactor = compactor.trim();
+        if !compactor.is_empty() {
+            config.compactor = Some(compactor.to_string());
+        }
+    }
+    if let Some(view) = settings.get("view").and_then(Value::as_u64) {
+        if view > 0 {
+            config.view = usize::try_from(view).unwrap_or(config.view);
+        }
+    }
+    if let Some(jobs) = settings.get("jobs").and_then(Value::as_u64) {
+        if jobs > 0 {
+            config.jobs = usize::try_from(jobs).unwrap_or(config.jobs);
+        }
+    }
+    if let Some(search) = settings.get("search").and_then(Value::as_bool) {
+        config.search = search;
+    }
+    if let Some(compactor) = config.compactor.clone() {
+        if config.compactor_model().is_none() {
+            diagnostics.warnings.push(format!(
+                "unii.compactor must be \"provider/model\", got \"{compactor}\""
+            ));
+        }
+    }
+    config
 }
 
 fn parse_provider_timeouts(
@@ -2947,6 +3034,7 @@ fn collect_unimplemented_keys(merged: &Value) -> Vec<String> {
         "instructions",
         "tools",
         "compaction",
+        "unii",
         "watcher",
         "disabled_providers",
         "enabled_providers",
@@ -3027,6 +3115,60 @@ mod tests {
             config.small_model.as_deref(),
             Some("anthropic/claude-haiku")
         );
+    }
+
+    #[test]
+    fn the_unii_memory_is_on_by_default() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(&json!({}), &mut diagnostics);
+
+        assert!(config.unii.enabled);
+        assert_eq!(config.unii.view, 128_000);
+        assert_eq!(config.unii.jobs, 4);
+        assert!(!config.unii.search);
+        assert!(config.unii.compactor.is_none());
+    }
+
+    #[test]
+    fn parses_the_unii_settings() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(
+            &json!({
+                "unii": {
+                    "enabled": false,
+                    "compactor": "openai/gpt-4.1-mini",
+                    "view": 64000,
+                    "jobs": 8,
+                    "search": true
+                }
+            }),
+            &mut diagnostics,
+        );
+
+        assert!(!config.unii.enabled);
+        assert_eq!(
+            config.unii.compactor_model(),
+            Some(("openai".to_string(), "gpt-4.1-mini".to_string()))
+        );
+        assert_eq!(config.unii.view, 64000);
+        assert_eq!(config.unii.jobs, 8);
+        assert!(config.unii.search);
+        assert!(diagnostics.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_compactor_without_a_provider_is_a_warning() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(
+            &json!({ "unii": { "compactor": "gpt-4.1-mini" } }),
+            &mut diagnostics,
+        );
+
+        assert!(config.unii.compactor_model().is_none());
+        assert!(diagnostics
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unii.compactor")));
     }
 
     #[test]

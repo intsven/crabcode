@@ -184,6 +184,7 @@ This project was inspired by [anomalyco/opencode](https://github.com/anomalyco/o
 - [x] ACP integration for compatible editors; see the [capability matrix](_docs/acp.mdx).
 - [x] No Claude Code oauth spoofing.
 - [x] No plugin ecosystem (If I think it's worth building, just make it built-in and configurable i.e. sounds)
+- [x] A chat that never ends: the [Unii memory](_docs/unii.md) keeps every message and shows the model a view of the whole chat.
 - [x] No desktop app
 
 ## Why?
