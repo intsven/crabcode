@@ -149,6 +149,43 @@ behavior changes. Remember any **running** session is still on the old binary:
 `crabnew` only affects *new* invocations, so restart the session you are testing
 in (ask the user first if it holds unsaved work).
 
+### `crabunii`: the Unii channel
+
+`crabunii` runs the newest published **crabcode-unii** build — the branch with
+the Unii memory (see `crabcode/_docs/unii.md`).
+
+```powershell
+crabunii                      # run the newest published build
+crabunii --build              # build + publish first, then run
+```
+
+It is `C:\Users\PC\.bun\bin\crabunii.cmd` (already on PATH), and it points at
+a snapshot in `D:\Programming\CrabCodeRoot\versions-unii\`, never at
+`target\release\crabcode.exe`.
+
+The difference from `crabnew` is the important part: **an Unii snapshot is
+never overwritten.** Each build gets its own file, named after the build stamp
+the binary carries:
+
+```
+versions-unii\crabcode-unii-20261021-1524.exe
+```
+
+Building again adds a *new* file and repoints the alias at it; the old build
+stays exactly as it was, and is still runnable on its own. A republish of the
+very same binary repoints the alias and copies nothing.
+
+- The channel lives in its own folder on purpose: the crabcode channel's
+  prune matches `crabcode-*.exe`, which would otherwise eat the Unii
+  snapshots.
+- The snapshot's name comes from the stamp the **binary itself** reports
+  (`crabcode.exe --version`), not from `build-stamp.txt`: build.rs writes that
+  file when the build *starts* and the exe is relinked when it *ends*, so a
+  publish landing in between would name the file after a stamp the binary
+  does not carry. Both publish scripts read the exe's own version.
+- Two builds inside the same minute get different names
+  (`crabcode-unii-<stamp>-2.exe`); the older one is never touched.
+
 ### `crabc`: the pinned copy
 
 ```powershell
