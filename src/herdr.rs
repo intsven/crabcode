@@ -116,6 +116,17 @@ pub fn is_active() -> bool {
 /// whatever `crabcode` happens to resolve to on `PATH` -- that would silently
 /// hand the pane to a different install. Must be a bare command name with no
 /// extension or directory separator, or herdr answers `invalid_resume_argv`.
+///
+/// The published snapshots are named after the build they carry, so their
+/// stems are not commands at all. Each channel therefore maps its snapshot
+/// stem back to the alias that runs it:
+///
+/// - `crabcode-<stamp>` is the crabcode channel, run by `crabnew`;
+/// - `crabcode-unii-<stamp>` is the Unii channel, run by `crabunii`.
+///
+/// The alias must be on `PATH` and must resolve to the same channel, or
+/// herdr would resume the pane with a different build than the one that
+/// reported it.
 fn agent() -> &'static str {
     AGENT.get_or_init(|| {
         if let Ok(custom) = std::env::var("CRABCODE_HERDR_AGENT") {
@@ -138,15 +149,34 @@ fn agent() -> &'static str {
             })
             .unwrap_or(DEFAULT_AGENT);
 
-        if stem.starts_with("crabcode-")
-            && stem.len() > 9
-            && stem[9..].chars().all(|c| c.is_ascii_digit() || c == '-')
-        {
-            return "crabnew".to_string();
+        if let Some(alias) = channel_alias(stem) {
+            return alias.to_string();
         }
 
         stem.to_string()
     })
+}
+
+/// The alias that runs a published snapshot, when the stem names one.
+///
+/// A snapshot stem is `<channel>-<stamp>`, optionally with a `-2` suffix when
+/// two builds share a minute. The stamp is digits and dashes, so the channel
+/// is the only part that is not.
+fn channel_alias(stem: &str) -> Option<&'static str> {
+    // The Unii channel is checked first: `crabcode-unii-<stamp>` also starts
+    // with `crabcode-`, and its stamp is not all digits.
+    for (prefix, alias) in [("crabcode-unii-", "crabunii"), ("crabcode-", "crabnew")] {
+        let Some(rest) = stem.strip_prefix(prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.chars().all(|c| c.is_ascii_digit() || c == '-') {
+            return Some(alias);
+        }
+    }
+    None
 }
 
 /// Map crabcode session status -> herdr agent state.
@@ -705,6 +735,51 @@ mod tests {
         assert!(!name.contains('\\'));
         assert!(!name.contains('\''));
         assert!(!name.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_published_snapshot_is_resumed_through_its_channel_alias() {
+        // The snapshots are named after the build they carry, so their stems
+        // are not commands. Each channel maps its stem back to the alias that
+        // runs it, or herdr would resume the pane with a command that does
+        // not exist.
+        assert_eq!(channel_alias("crabcode-20261021-1524"), Some("crabnew"));
+        assert_eq!(channel_alias("crabcode-20261021-1524-2"), Some("crabnew"));
+        assert_eq!(channel_alias("crabcode-unii-20261021-1524"), Some("crabunii"));
+        assert_eq!(
+            channel_alias("crabcode-unii-20261021-1524-2"),
+            Some("crabunii")
+        );
+    }
+
+    #[test]
+    fn a_plain_install_is_resumed_by_its_own_name() {
+        // A copy of the binary under another name is resumed by that name:
+        // herdr must not hand the pane to a different install.
+        assert_eq!(channel_alias("crabc"), None);
+        assert_eq!(channel_alias("crabcode"), None);
+        assert_eq!(channel_alias("crabunii"), None);
+    }
+
+    #[test]
+    fn a_stem_that_only_looks_like_a_snapshot_is_left_alone() {
+        // The stamp is digits and dashes: a name that carries letters is a
+        // real install, and must be resumed by its own name.
+        assert_eq!(channel_alias("crabcode-unii"), None);
+        assert_eq!(channel_alias("crabcode-"), None);
+        assert_eq!(channel_alias("crabcode-unii-abc"), None);
+        assert_eq!(channel_alias("crabcode-release"), None);
+    }
+
+    #[test]
+    fn the_unii_alias_is_a_command_herdr_can_run() {
+        // herdr resolves resume_argv[0] through PATH and PATHEXT, and
+        // rejects anything that is not a bare command name.
+        let alias = channel_alias("crabcode-unii-20261021-1524").expect("an alias");
+        assert_eq!(alias, "crabunii");
+        assert!(!alias.contains('.'));
+        assert!(!alias.contains('/'));
+        assert!(!alias.contains('\\'));
     }
 
     #[test]

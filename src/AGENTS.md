@@ -186,6 +186,35 @@ very same binary repoints the alias and copies nothing.
 - Two builds inside the same minute get different names
   (`crabcode-unii-<stamp>-2.exe`); the older one is never touched.
 
+### How crabunii presents itself to herdr
+
+herdr learns a pane's agent from the report crabcode sends, and it replays
+the report's `resume_argv` when the server restarts. The first element of
+that argv must be **a plain command name, not a path** — herdr resolves it
+through PATH and PATHEXT, and answers `invalid_resume_argv` otherwise.
+
+The published snapshots are named after the build they carry
+(`crabcode-unii-<stamp>.exe`), so their stems are *not* commands. Each
+channel therefore maps its snapshot stem back to the alias that runs it
+(`src/herdr.rs`, `channel_alias`):
+
+| the running exe | reported as | resumed with |
+| --- | --- | --- |
+| `crabcode-<stamp>.exe` | `crabnew` | `crabnew` |
+| `crabcode-unii-<stamp>.exe` | `crabunii` | `crabunii` |
+| `crabc.exe` | `crabc` | `crabc` |
+
+Without that mapping a Unii pane reported itself as
+`crabcode-unii-20261021-1524`: a filename that herdr would happily store and
+then fail to run. The alias must be on PATH and must resolve to the same
+channel, or the pane comes back as a different build than the one that
+reported it.
+
+- `CRABCODE_HERDR_AGENT` overrides the whole thing, for a build that wants
+  a name of its own.
+- A running instance keeps the name it reported: a pane started before this
+  mapping existed still shows the old name until it is restarted.
+
 ### Keeping CrabCode-Unii in step with crabcode
 
 The Unii repo (`git@github.com:intsven/CrabCode-Unii.git`, the `unii` remote)
