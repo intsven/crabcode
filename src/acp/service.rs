@@ -3280,23 +3280,56 @@ fn send_tool_result(
     let payload = serde_json::from_str::<serde_json::Value>(&result.content).unwrap_or_else(
         |_| serde_json::json!({ "status": "error", "output_preview": result.content }),
     );
-    let status = match payload.get("status").and_then(serde_json::Value::as_str) {
-        Some("ok") => ToolCallStatus::Completed,
-        _ => ToolCallStatus::Failed,
-    };
-    let content = tool_result_content(&payload, cwd);
-    let locations = tool_result_locations(&payload, cwd);
-    let mut fields = ToolCallUpdateFields::new()
-        .status(status)
-        .content((!content.is_empty()).then_some(content))
-        .raw_output(payload);
-    if !locations.is_empty() {
-        fields = fields.locations(locations);
-    }
-    let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(result.tool_call_id, fields));
+    send_tool_result_payload(
+        connection,
+        session_id,
+        result.tool_call_id.clone(),
+        payload,
+        cwd,
+    )
+}
+
+/// Report a tool result that is already a structured payload.
+///
+/// The live path decodes [`crate::llm::ToolCallResult::content`] and lands here;
+/// history replay already holds the decoded part and enters directly. Both must
+/// agree, because a resumed session that reports a successful tool call as
+/// failed is worse than showing no result at all.
+fn send_tool_result_payload(
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
+    tool_call_id: String,
+    payload: serde_json::Value,
+    cwd: &Path,
+) -> Result<(), Error> {
+    let fields = tool_result_fields(&payload, cwd);
+    let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id, fields));
     connection
         .send_notification(SessionNotification::new(session_id.to_string(), update))
         .map_err(|_| internal_error())
+}
+
+/// A stored payload says `ok` for success; the live stream can also carry the
+/// long-form statuses, so accept both vocabularies.
+fn tool_result_status(payload: &serde_json::Value) -> ToolCallStatus {
+    match payload.get("status").and_then(serde_json::Value::as_str) {
+        Some("ok") | Some("completed") => ToolCallStatus::Completed,
+        Some("running") | Some("pending") => ToolCallStatus::InProgress,
+        _ => ToolCallStatus::Failed,
+    }
+}
+
+fn tool_result_fields(payload: &serde_json::Value, cwd: &Path) -> ToolCallUpdateFields {
+    let content = tool_result_content(payload, cwd);
+    let locations = tool_result_locations(payload, cwd);
+    let mut fields = ToolCallUpdateFields::new()
+        .status(tool_result_status(payload))
+        .content((!content.is_empty()).then_some(content))
+        .raw_output(payload.clone());
+    if !locations.is_empty() {
+        fields = fields.locations(locations);
+    }
+    fields
 }
 
 fn send_usage(
@@ -3622,23 +3655,15 @@ fn replay_tool_result(
     let Some(tool_call_id) = part.tool_id() else {
         return Ok(());
     };
-    let content = part
-        .data
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    send_tool_result(
-        connection,
-        session_id,
-        crate::llm::ToolCallResult {
-            tool_call_id: tool_call_id.to_string(),
-            role: "tool".to_string(),
-            name: part.tool_name().unwrap_or("tool").to_string(),
-            content,
-        },
-        cwd,
-    )
+    // A stored tool result *is* the payload: `status`, `output`, `output_preview`,
+    // `metadata`, `images` live in the part data. It never had a `content`
+    // string, so decoding one yielded "" and every replayed result was reported
+    // as failed with an empty preview.
+    let mut payload = part.data.clone();
+    if payload.get("status").is_none() {
+        payload["status"] = serde_json::Value::String("error".to_string());
+    }
+    send_tool_result_payload(connection, session_id, tool_call_id.to_string(), payload, cwd)
 }
 
 fn tool_kind(tool_name: &str) -> ToolKind {
@@ -4355,6 +4380,37 @@ mod tests {
         let payload = serde_json::json!({"output_preview": "legacy output"});
 
         assert_eq!(tool_result_text(&payload), "legacy output");
+    }
+
+    /// Regression: `session/load` used to decode a `content` string that stored
+    /// parts never had, so every replayed tool result was reported as failed
+    /// with an empty preview -- a resumed session painted successful tool calls
+    /// red and hid their output.
+    #[test]
+    fn acp_replayed_tool_result_keeps_its_recorded_status_and_output() {
+        // Exactly what history stores for a completed `write` call.
+        let part = crate::session::types::MessagePart {
+            part_type: "tool_result".to_string(),
+            data: serde_json::json!({
+                "type": "tool_result",
+                "id": "call_1",
+                "name": "write",
+                "status": "ok",
+                "args": {"file_path": "stats.txt", "content": "alpha\nbeta\ngamma"},
+                "title": "Write: stats.txt",
+                "output": "Created file with 16 bytes",
+                "output_preview": "Created file with 16 bytes",
+                "metadata": {"old_text": null, "new_text": "alpha\nbeta\ngamma", "path": "stats.txt"},
+                "images": []
+            }),
+        };
+
+        // This is the payload the replay path now hands to the update builder.
+        assert_eq!(tool_result_status(&part.data), ToolCallStatus::Completed);
+        assert_eq!(tool_result_text(&part.data), "Created file with 16 bytes");
+
+        let failed = serde_json::json!({"status": "error", "output_preview": "boom"});
+        assert_eq!(tool_result_status(&failed), ToolCallStatus::Failed);
     }
 
     #[test]
