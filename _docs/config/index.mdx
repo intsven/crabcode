@@ -153,6 +153,22 @@ You can also override permissions per agent. Agent rules are merged after global
 
 Plan mode is read-only by default and does not expose `bash`, `write`, or `edit` unless an explicit agent tool policy enables them. The existing safety prompts for sensitive reads, external paths, and repeated identical tool calls remain active by default.
 
+### MCP tools
+
+MCP tools are checked like any other tool, but crabcode follows opencode's behaviour for them by default:
+
+```jsonc title="crabcode.jsonc"
+{
+  // "opencode" (default) | "strict"  (also accepts true / false)
+  "mcp_permissions": "opencode",
+}
+```
+
+- `opencode` — MCP tools are allowed unless a `permission` rule says `ask` or `deny`. The repeated-call (`doom_loop`) guard never prompts for them, so the same tool can be called as often as the task needs.
+- `strict` — the previous crabcode behaviour: the third identical call in a row raises a `doom_loop` prompt.
+
+The repeated-call guard now counts only *consecutive* identical calls. Any different call resets the count, and an explicit `permission.doom_loop` rule still governs it in both modes.
+
 ## Agents
 
 crabcode builds one runtime agent registry from built-in agents, OpenCode markdown agent files, and JSON config. Built-ins include `build`, `plan`, `explore`, and `general`.

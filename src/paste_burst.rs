@@ -445,7 +445,7 @@ mod tests {
     fn multiline_paste_test_harness() {
         let line1 = "This is the first line of a multiline paste test into crabcode, if you only see this line the multiline paste functionality is broken, wait for second line to continue.";
         let line2 = "Second line: Does it paste as one block instantly now without starting the agent loop by the new lines contained in this paste.";
-        
+
         let mut keys = Vec::new();
         for c in line1.chars() {
             keys.push(key(KeyCode::Char(c)));

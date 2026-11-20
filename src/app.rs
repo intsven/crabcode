@@ -19,6 +19,7 @@ use crate::command::parser::InputType;
 use crate::command::registry::Registry;
 use crate::session::manager::SessionManager;
 use crate::tools::{PermissionResponse, ToolHandler};
+use rand::Rng;
 
 use crate::push_toast;
 use crate::toast::{self, Toast, ToastAction, ToastLevel};
@@ -51,6 +52,9 @@ use crate::views::home::{init_home, render_home};
 use crate::views::jobs_dialog::{
     handle_jobs_dialog_key_event, handle_jobs_dialog_mouse_event, init_jobs_dialog,
     render_jobs_dialog, JobsDialogAction,
+};
+use crate::views::logs_dialog::{
+    handle_logs_dialog_key_event, render_logs_dialog, LogsDialogAction,
 };
 use crate::views::mcp_dialog::{
     handle_mcp_dialog_key_event, handle_mcp_dialog_mouse_event, init_mcp_dialog, render_mcp_dialog,
@@ -110,11 +114,11 @@ use crate::views::title_dialog::{
     render_title_dialog, TitleDialogAction,
 };
 use crate::views::{
-    AgentsDialogState, ChatState, ConnectDialogState, HomeState, JobsDialogState, McpDialogState,
-    ModelsDialogState, MoveSessionDialogState, PermissionDialogState, ProviderOAuthFlowState,
-    QuestionDialogState, RemoteDialogState, SessionRenameDialogState, SessionsDialogState,
-    StatusDialogState, StorageDialogState, SuggestionsPopupState, TerminalSessionDialogState,
-    ThemesDialogState, TitleDialogState, VariantsDialogState,
+    AgentsDialogState, ChatState, ConnectDialogState, HomeState, JobsDialogState, LogsDialogState,
+    McpDialogState, ModelsDialogState, MoveSessionDialogState, PermissionDialogState,
+    ProviderOAuthFlowState, QuestionDialogState, RemoteDialogState, SessionRenameDialogState,
+    SessionsDialogState, StatusDialogState, StorageDialogState, SuggestionsPopupState,
+    TerminalSessionDialogState, ThemesDialogState, TitleDialogState, VariantsDialogState,
 };
 
 use crate::{
@@ -248,6 +252,7 @@ pub enum OverlayFocus {
     McpDialog,
     TimelineDialog,
     JobsDialog,
+    LogsDialog,
     CopyActions,
     MessageActions,
     CommandPalette,
@@ -853,10 +858,15 @@ struct ClientSessionState {
     find_bar: FindBar,
     unread_completed: bool,
     retry_status: Option<StreamingRetryStatus>,
+    /// Per-session auto-continue override. Initialized from the config
+    /// default when the session view state is first created; toggling
+    /// `/auto-continue` changes only this session's value and never
+    /// writes back to the config file.
+    auto_continue: bool,
 }
 
 impl ClientSessionState {
-    fn with_chat(chat: Chat) -> Self {
+    fn with_chat(chat: Chat, auto_continue: bool) -> Self {
         Self {
             chat,
             input_draft: String::new(),
@@ -868,6 +878,7 @@ impl ClientSessionState {
             find_bar: FindBar::new(),
             unread_completed: false,
             retry_status: None,
+            auto_continue,
         }
     }
 }
@@ -908,6 +919,7 @@ pub struct App {
     pub which_key_state: crate::views::which_key::WhichKeyState,
     pub timeline_dialog_state: crate::views::timeline_dialog::TimelineDialogState,
     pub jobs_dialog_state: JobsDialogState,
+    pub logs_dialog_state: LogsDialogState,
     /// Last-rendered jobs chip hit area (chat status line); set during render.
     jobs_chip_area: Option<ratatui::layout::Rect>,
     /// Last-rendered pending-block action hit areas; set during render.
@@ -936,6 +948,7 @@ pub struct App {
     mcp_oauth_in_progress: Option<String>,
     compaction_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<CompactionTaskMessage>>,
     compaction_pending: Option<CompactionPending>,
+    auto_continue_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     storage_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<StorageTaskMessage>>,
     models_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<ModelsTaskMessage>>,
     models_dialog_provider_ids: Option<Vec<String>>,
@@ -989,6 +1002,9 @@ pub struct App {
     /// The memory that keeps the chat: the view of it, and the tools.
     pub unii: crate::config::configuration::UniiConfig,
     pub mcp: crate::config::configuration::McpConfig,
+    /// When enabled, auto-continue the model turn after a random 1-5s delay
+    /// if the last assistant output does not contain `TASK_DONE_AND_VERIFIED`.
+    pub auto_continue: bool,
     mcp_manager: Option<std::sync::Arc<tokio::sync::Mutex<crate::mcp::McpManager>>>,
     mcp_summary: crate::views::home::McpSummary,
     mcp_server_views: Vec<crate::mcp::McpServerView>,
@@ -1099,6 +1115,7 @@ impl App {
         let which_key_state = crate::views::which_key::init_which_key();
         let timeline_dialog_state = crate::views::timeline_dialog::init_timeline_dialog();
         let jobs_dialog_state = init_jobs_dialog();
+        let logs_dialog_state = LogsDialogState::default();
         let command_palette_state = init_command_palette();
         let find_bar = FindBar::new();
         let storage_dialog_state = init_storage_dialog();
@@ -1142,7 +1159,7 @@ impl App {
             .cloned()
             .unwrap_or_else(theme::Theme::load_builtin_default);
         let colors = theme_for_colors.get_colors_with(dark_mode, theme_transparent);
-        let chat_state = init_chat(chat, &agent, &colors, true);
+        let chat_state = init_chat(chat, &agent, &colors, true, false);
         let session_rename_dialog_state = init_session_rename_dialog(colors);
         let now = std::time::Instant::now();
 
@@ -1182,6 +1199,7 @@ impl App {
             which_key_state,
             timeline_dialog_state,
             jobs_dialog_state,
+            logs_dialog_state,
             jobs_chip_area: None,
             queued_edit_area: None,
             queued_send_area: None,
@@ -1201,6 +1219,7 @@ impl App {
             mcp_oauth_in_progress: None,
             compaction_receiver: None,
             compaction_pending: None,
+            auto_continue_receiver: None,
             storage_receiver: None,
             models_receiver: None,
             models_dialog_provider_ids: None,
@@ -1241,6 +1260,7 @@ impl App {
             compaction: crate::config::configuration::CompactionConfig::default(),
             unii: crate::config::configuration::UniiConfig::default(),
             mcp: crate::config::configuration::McpConfig::default(),
+            auto_continue: false,
             mcp_manager: None,
             mcp_summary: crate::views::home::McpSummary::default(),
             mcp_server_views: Vec::new(),
@@ -1473,6 +1493,7 @@ impl App {
         self.websearch = loaded_config.merged_config.websearch.clone();
         self.compaction = loaded_config.merged_config.compaction.clone();
         self.unii = loaded_config.merged_config.unii.clone();
+        self.auto_continue = loaded_config.merged_config.auto_continue;
         // The memory is the service's business: it keeps the chats.
         let service = crate::session::unii::service();
         service.set_enabled(self.unii.enabled);
@@ -1551,6 +1572,15 @@ impl App {
 
     fn play_sound_event(&self, event: crate::sound::SoundEvent) {
         self.play_sound_event_with_notification_detail(event, None);
+    }
+
+    /// Whether the terminal window hosting this TUI currently has focus.
+    ///
+    /// A background (unfocused) pane still has to stay live, but redrawing it at
+    /// streaming/fast cadence only burns CPU and floods the terminal multiplexer
+    /// with screen updates nobody is looking at.
+    pub fn is_terminal_focused(&self) -> bool {
+        self.terminal_focused
     }
 
     pub fn set_terminal_focused(&mut self, focused: bool) {
@@ -1867,7 +1897,7 @@ impl App {
 
         self.session_view_states.insert(
             session_id.to_string(),
-            ClientSessionState::with_chat(self.chat_with_messages(messages)),
+            ClientSessionState::with_chat(self.chat_with_messages(messages), self.auto_continue),
         );
     }
 
@@ -1895,11 +1925,12 @@ impl App {
             let state = self
                 .session_view_states
                 .entry(session_id)
-                .or_insert_with(|| ClientSessionState::with_chat(Chat::new()));
+                .or_insert_with(|| ClientSessionState::with_chat(Chat::new(), self.auto_continue));
             state.chat = std::mem::take(&mut self.chat_state.chat);
             state.find_bar = std::mem::take(&mut self.find_bar);
             state.input_draft = draft_text;
             state.input_image_paths = draft_images;
+            state.auto_continue = self.chat_state.auto_continue;
         }
     }
 
@@ -1947,6 +1978,7 @@ impl App {
                 self.input.set_text_with_local_images(&draft, images);
             }
             state.unread_completed = false;
+            self.chat_state.auto_continue = state.auto_continue;
         } else {
             self.chat_state.chat.clear();
             self.input.clear();
@@ -1963,6 +1995,7 @@ impl App {
         let previous_id = self.session_manager.get_current_session_id().cloned();
         self.save_active_session_view_state();
         self.session_manager.switch_session(session_id);
+        crate::logging::set_session(session_id);
         self.pending_session_title = None;
         self.load_session_view_state(session_id);
         // Pending hitboxes are re-rendered for the new session; drop stale hover.
@@ -2303,9 +2336,10 @@ impl App {
         // New session has no pending block; drop stale hover.
         self.clear_queued_hover();
         let session_id = self.session_manager.create_session(title);
+        crate::logging::set_session(&session_id);
         self.session_view_states.insert(
             session_id.clone(),
-            ClientSessionState::with_chat(self.new_chat()),
+            ClientSessionState::with_chat(self.new_chat(), self.chat_state.auto_continue),
         );
         self.chat_state.chat.clear();
         self.input.clear();
@@ -2358,6 +2392,24 @@ impl App {
         else {
             return false;
         };
+
+        // During a turn, every message from the assistant boundary on can still
+        // change -- the reply grows, tool results attach to it -- while
+        // everything before it is immutable. Persist just that suffix instead of
+        // DELETE+re-INSERTing the whole transcript every 250ms.
+        //
+        // The final persist of a turn goes through here too, so this path has to
+        // write the completed text, not skip it: a snapshot that only inserts
+        // *new* messages would leave the durable reply at its first fragment.
+        if let Some((start, _, _)) = self.streaming_boundary_for_session(session_id) {
+            if self
+                .session_manager
+                .sync_session_messages_from(session_id, &messages, start)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
 
         self.session_manager
             .replace_session_messages(session_id, messages)
@@ -3916,6 +3968,19 @@ impl App {
             return;
         }
 
+        // Ctrl+L opens the logs viewer wherever no modal dialog owns keys.
+        if key.code == KeyCode::Char('l')
+            && key.modifiers == event::KeyModifiers::CONTROL
+            && matches!(
+                self.overlay_focus,
+                OverlayFocus::None | OverlayFocus::SuggestionsPopup
+            )
+        {
+            self.open_logs_dialog();
+            self.record_overlay_close_after_key(overlay_before_key);
+            return;
+        }
+
         // Shift+Tab cycles primary agents (OpenCode v2). It has to run before the
         // suggestions popup, which treats plain Tab as autocomplete. Kitty reports
         // this as Tab+Shift; classic terminals report BackTab.
@@ -4612,6 +4677,15 @@ impl App {
                 }
                 true
             }
+            OverlayFocus::LogsDialog => {
+                let action = handle_logs_dialog_key_event(&mut self.logs_dialog_state, key);
+                if matches!(action, LogsDialogAction::Close) || !self.logs_dialog_state.is_visible()
+                {
+                    self.logs_dialog_state.hide();
+                    self.overlay_focus = OverlayFocus::None;
+                }
+                true
+            }
             OverlayFocus::StorageDialog => {
                 let action = handle_storage_dialog_key_event(&mut self.storage_dialog_state, key);
                 self.handle_storage_dialog_action(action);
@@ -4658,6 +4732,10 @@ impl App {
                     crate::views::which_key::WhichKeyAction::ShowJobs => {
                         self.overlay_focus = OverlayFocus::None;
                         self.open_jobs_dialog();
+                    }
+                    crate::views::which_key::WhichKeyAction::ShowLogs => {
+                        self.overlay_focus = OverlayFocus::None;
+                        self.open_logs_dialog();
                     }
                     crate::views::which_key::WhichKeyAction::ToggleThinking => {
                         self.overlay_focus = OverlayFocus::None;
@@ -5487,6 +5565,17 @@ impl App {
             let position = ratatui::layout::Position::new(mouse.column, mouse.row);
             if !self.status_dialog_state.contains(position) {
                 self.status_dialog_state.hide();
+                self.overlay_focus = OverlayFocus::None;
+            }
+            return;
+        }
+
+        if self.overlay_focus == OverlayFocus::LogsDialog
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            let position = ratatui::layout::Position::new(mouse.column, mouse.row);
+            if !self.logs_dialog_state.contains(position) {
+                self.logs_dialog_state.hide();
                 self.overlay_focus = OverlayFocus::None;
             }
             return;
@@ -6700,6 +6789,7 @@ impl App {
                     CommandPaletteAppAction::OpenSkillsDialog => self.show_skills_dialog(),
                     CommandPaletteAppAction::OpenMcpDialog => self.show_mcp_dialog(),
                     CommandPaletteAppAction::OpenJobs => self.open_jobs_dialog(),
+                    CommandPaletteAppAction::OpenLogs => self.open_logs_dialog(),
                     CommandPaletteAppAction::RecallPending => {
                         self.recall_pending_messages_for_current_session();
                     }
@@ -7549,6 +7639,19 @@ impl App {
                     self.open_status_dialog(&parsed.args);
                     return;
                 }
+                if parsed.name == "logs" {
+                    if !parsed.args.is_empty() {
+                        self.play_sound_event(crate::sound::SoundEvent::Error);
+                        push_toast(Toast::new(
+                            "Usage: /logs",
+                            ToastLevel::Error,
+                            Some(std::time::Duration::from_secs(3)),
+                        ));
+                    } else {
+                        self.open_logs_dialog();
+                    }
+                    return;
+                }
                 if parsed.name == "copy" {
                     self.open_copy_actions_dialog();
                     return;
@@ -7805,6 +7908,19 @@ impl App {
             self.open_status_dialog(&parsed.args);
             return;
         }
+        if parsed.name == "logs" {
+            if !parsed.args.is_empty() {
+                self.play_sound_event(crate::sound::SoundEvent::Error);
+                push_toast(Toast::new(
+                    "Usage: /logs",
+                    ToastLevel::Error,
+                    Some(std::time::Duration::from_secs(3)),
+                ));
+            } else {
+                self.open_logs_dialog();
+            }
+            return;
+        }
         if parsed.name == "copy" {
             self.open_copy_actions_dialog();
             return;
@@ -7894,6 +8010,16 @@ impl App {
         }
         if self.command_matches(&parsed.name, "btw") {
             self.handle_btw_command(&parsed);
+            return;
+        }
+        if parsed.name == "auto-continue" && self.base_focus == BaseFocus::Chat {
+            self.chat_state.auto_continue = !self.chat_state.auto_continue;
+            let state = if self.chat_state.auto_continue { "on" } else { "off" };
+            push_toast(Toast::new(
+                format!("Auto-continue {state}"),
+                ToastLevel::Info,
+                Some(std::time::Duration::from_secs(3)),
+            ));
             return;
         }
         if self.reject_chat_only_command_outside_chat(&parsed.name) {
@@ -8211,6 +8337,13 @@ impl App {
             .refresh_from_registry(&self.process_registry, self.session_spinner_frame);
         self.jobs_dialog_state.show();
         self.overlay_focus = OverlayFocus::JobsDialog;
+    }
+
+    fn open_logs_dialog(&mut self) {
+        self.reset_esc_primed_state();
+        self.logs_dialog_state.refresh();
+        self.logs_dialog_state.show();
+        self.overlay_focus = OverlayFocus::LogsDialog;
     }
 
     fn handle_jobs_dialog_action(&mut self, action: JobsDialogAction) {
@@ -10819,6 +10952,7 @@ impl App {
         let update_toasted = self.process_update_check_events();
         let upgrade_toasted = self.process_upgrade_events();
         self.process_compaction_events();
+        self.process_auto_continue_events();
         self.process_storage_events();
         self.process_models_events();
         self.process_title_generation_events();
@@ -11214,11 +11348,35 @@ impl App {
             return;
         };
 
-        let _ = self.session_manager.set_session_status(
-            session_id,
-            crate::session::types::SessionStatus::Idle,
-            None,
-        );
+        // Decide whether to auto-continue before marking the session idle.
+        // When auto-continuing we keep herdr from seeing the pane as done.
+        let should_auto_continue = self.chat_state.auto_continue
+            && self.session_manager.parent_id_of(session_id).is_none()
+            && !self
+                .chat_state
+                .chat
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == crate::session::types::MessageRole::Assistant && m.is_complete)
+                .is_some_and(|m| m.content.contains("TASK_DONE_AND_VERIFIED"));
+
+        if should_auto_continue {
+            self.schedule_auto_continue(session_id.to_string());
+            // Keep the session active so herdr does not report it as
+            // idle/done while we wait to re-submit the turn.
+            let _ = self.session_manager.set_session_status(
+                session_id,
+                crate::session::types::SessionStatus::Waiting,
+                None,
+            );
+        } else {
+            let _ = self.session_manager.set_session_status(
+                session_id,
+                crate::session::types::SessionStatus::Idle,
+                None,
+            );
+        }
 
         if !self.is_active_session(session_id) {
             if let Some(state) = self.session_view_states.get_mut(session_id) {
@@ -11233,16 +11391,81 @@ impl App {
         if self.submit_queued_messages_for_session(session_id) {
             return;
         }
-        let completion_event = if self.session_manager.parent_id_of(session_id).is_some() {
-            crate::sound::SoundEvent::SubagentComplete
-        } else {
-            crate::sound::SoundEvent::Complete
+
+        if !should_auto_continue {
+            let completion_event = if self.session_manager.parent_id_of(session_id).is_some() {
+                crate::sound::SoundEvent::SubagentComplete
+            } else {
+                crate::sound::SoundEvent::Complete
+            };
+            self.play_sound_event_with_notification_detail(
+                completion_event,
+                completion_stats.as_deref(),
+            );
+            self.notify_terminal_event(completion_event);
+        }
+    }
+
+    /// Schedule an auto-continue turn for `session_id` after a random
+    /// 1-5 second delay. The background task sends the session id on a
+    /// channel that the event loop drains to re-start the turn.
+    fn schedule_auto_continue(&mut self, session_id: String) {
+        if self.auto_continue_receiver.is_some() {
+            // Already pending; avoid stacking.
+            return;
+        }
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+        self.auto_continue_receiver = Some(receiver);
+
+        let delay_ms = rand::thread_rng().gen_range(1000..=5000);
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
+            }
+            let _ = sender.send(session_id);
+        });
+    }
+
+    /// Drain the auto-continue channel and re-start the turn for the
+    /// signaled session if it is not already streaming.
+    fn process_auto_continue_events(&mut self) {
+        let Some(receiver) = &mut self.auto_continue_receiver else {
+            return;
         };
-        self.play_sound_event_with_notification_detail(
-            completion_event,
-            completion_stats.as_deref(),
-        );
-        self.notify_terminal_event(completion_event);
+        let mut session_ids = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(session_id) => session_ids.push(session_id),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.auto_continue_receiver = None;
+
+        for session_id in session_ids {
+            // Only auto-continue if the session is idle (not currently streaming)
+            // and it is the active session.
+            let not_streaming = self
+                .session_manager
+                .get_session_ref(&session_id)
+                .is_some_and(|s| s.status != crate::session::types::SessionStatus::Streaming);
+            let is_current = self
+                .session_manager
+                .get_current_session_id()
+                .is_some_and(|id| id == &session_id);
+            if not_streaming && is_current && !self.is_streaming {
+                let _ = self.start_llm_streaming_with_guidance(
+                    "",
+                    Some(
+                        "Continue working on the task. The previous assistant output did not \
+                         contain TASK_DONE_AND_VERIFIED, so the task is not yet considered done \
+                         and verified. Proceed with the next step.",
+                    ),
+                );
+            }
+        }
     }
 
     fn maybe_start_auto_compaction(&mut self, session_id: &str) -> bool {
@@ -13079,6 +13302,10 @@ impl App {
             render_jobs_dialog(f, &mut self.jobs_dialog_state, size, colors);
         }
 
+        if self.logs_dialog_state.is_visible() && self.overlay_focus == OverlayFocus::LogsDialog {
+            render_logs_dialog(f, &mut self.logs_dialog_state, size, &colors);
+        }
+
         if self.overlay_focus == OverlayFocus::CopyActions {
             if let Some(ref mut dialog) = self.copy_actions_dialog {
                 dialog.render(f, size, colors);
@@ -13942,7 +14169,7 @@ mod tests {
             command_registry: registry,
             session_manager: SessionManager::new(),
             home_state: init_home(),
-            chat_state: init_chat(Chat::new(), "Build", &colors, true),
+            chat_state: init_chat(Chat::new(), "Build", &colors, true, false),
             suggestions_popup_state: init_suggestions_popup(Popup::new()),
             agents_dialog_state: init_agents_dialog("Select agent", vec![]),
             models_dialog_state: init_models_dialog("Models", vec![]),
@@ -13971,6 +14198,7 @@ mod tests {
             which_key_state: crate::views::which_key::init_which_key(),
             timeline_dialog_state: crate::views::timeline_dialog::init_timeline_dialog(),
             jobs_dialog_state: init_jobs_dialog(),
+            logs_dialog_state: LogsDialogState::default(),
             jobs_chip_area: None,
             queued_edit_area: None,
             queued_send_area: None,
@@ -13990,6 +14218,7 @@ mod tests {
             mcp_oauth_in_progress: None,
             compaction_receiver: None,
             compaction_pending: None,
+            auto_continue_receiver: None,
             storage_receiver: None,
             models_receiver: None,
             models_dialog_provider_ids: None,
@@ -14030,6 +14259,7 @@ mod tests {
             compaction: crate::config::configuration::CompactionConfig::default(),
             unii: crate::config::configuration::UniiConfig::default(),
             mcp: crate::config::configuration::McpConfig::default(),
+            auto_continue: false,
             mcp_manager: None,
             mcp_summary: crate::views::home::McpSummary::default(),
             mcp_server_views: Vec::new(),
@@ -17825,6 +18055,83 @@ mod tests {
             tool_payload["output_preview"],
             "Streaming cancelled by user"
         );
+    }
+
+    /// Regression: a streaming snapshot used to append only *new* messages, so
+    /// a reply that grew without adding a message -- the normal case -- was
+    /// never written again, and the durable transcript kept the first fragment
+    /// (or nothing at all, because the placeholder row was already inserted).
+    #[test]
+    fn streaming_snapshot_persists_the_growing_reply() {
+        let mut app = test_app();
+        app.session_manager = SessionManager::new().with_history().unwrap();
+        app.small_model = None;
+        let session_id = app.create_new_session(Some("Growing reply".to_string()));
+
+        let user_message = crate::session::types::Message::user("Prompt");
+        app.chat_state.chat.add_message(user_message.clone());
+        app.session_manager
+            .add_message_to_current_session(&user_message)
+            .unwrap();
+
+        // Exactly what `start_llm_streaming` does: the empty assistant
+        // placeholder is the turn boundary and starts incomplete, so the loop
+        // grows it in place instead of opening a new segment.
+        let boundary = app.chat_state.chat.messages.len();
+        app.chat_state.chat.add_assistant_message("");
+        {
+            let last = app.chat_state.chat.messages.last_mut().unwrap();
+            last.is_complete = false;
+            last.model = Some("test-model".to_string());
+            last.provider = Some("test-provider".to_string());
+        }
+        let placeholder = app.chat_state.chat.messages.last().unwrap().clone();
+        app.session_manager
+            .add_message_to_session(&session_id, &placeholder)
+            .unwrap();
+
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        app.session_view_states.get_mut(&session_id).unwrap().stream =
+            Some(SessionStreamState::new(
+                receiver,
+                tokio_util::sync::CancellationToken::new(),
+                Some("test-model".to_string()),
+                Some("test-provider".to_string()),
+                boundary,
+            ));
+        app.is_streaming = true;
+
+        app.chat_state.chat.append_to_last_assistant("Hello");
+        app.mark_streaming_snapshot_pending(&session_id);
+        app.maybe_persist_streaming_snapshot_for_session(&session_id, true);
+
+        // The same message keeps growing; no message is added, so the message
+        // count is unchanged while the reply is not.
+        app.chat_state.chat.append_to_last_assistant(", world");
+        app.mark_streaming_snapshot_pending(&session_id);
+        app.maybe_persist_streaming_snapshot_for_session(&session_id, true);
+
+        // Finalize the turn, as `finish_streaming_session` does.
+        app.chat_state.chat.mark_streaming_end();
+        app.chat_state.chat.append_to_last_assistant("!");
+        assert!(app.persist_chat_messages_for_session(&session_id));
+
+        let dao = crate::persistence::HistoryDAO::new().unwrap();
+        let db_id = app.session_manager.get_db_id(&session_id).unwrap();
+        let persisted = dao.get_messages(db_id).unwrap();
+        assert_eq!(persisted.len(), 2, "the reply must not be duplicated");
+        assert_eq!(persisted[0].id, user_message.id);
+        assert_eq!(persisted[1].id, placeholder.id);
+        let restored: crate::session::types::Message = persisted[1].clone().try_into().unwrap();
+        assert_eq!(restored.content, "Hello, world!");
+        assert_eq!(restored.model.as_deref(), Some("test-model"));
+        assert_eq!(restored.provider.as_deref(), Some("test-provider"));
+
+        // The manager's own transcript mirrors the turn so later reads see the
+        // tool rows the loop appended.
+        let session = app.session_manager.get_session_ref(&session_id).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[1].content, "Hello, world!");
     }
 
     #[test]

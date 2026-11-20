@@ -144,7 +144,9 @@ fn type_char(app: &mut App, terminal: &mut Terminal<TestBackend>, stats: &mut St
     terminal.draw(|frame| app.render(frame)).unwrap();
     let total = started.elapsed();
     stats.key_us.push(after_key.as_micros());
-    stats.frame_us.push(total.saturating_sub(after_key).as_micros());
+    stats
+        .frame_us
+        .push(total.saturating_sub(after_key).as_micros());
     stats.samples_us.push(total.as_micros());
 }
 
@@ -189,7 +191,9 @@ pub fn run(app: &mut App) -> i32 {
     // carrying the tool rows the loop produced so far.
     let mut streaming_message = Message::incomplete(String::new());
     for index in 0..tool_part_count {
-        streaming_message.parts.extend(tool_parts(index, tool_bytes));
+        streaming_message
+            .parts
+            .extend(tool_parts(index, tool_bytes));
     }
     app.chat_state.chat.add_message(streaming_message);
     app.chat_state.chat.begin_streaming_turn();

@@ -345,7 +345,7 @@ pub fn render_home(
         home_chunks[4],
     );
 
-    let status_bar = StatusBar::new(version, cwd, branch, agent, model);
+    let status_bar = StatusBar::new(version, cwd, branch, agent, model, false);
     status_bar.render(f, main_chunks[1], colors);
 }
 

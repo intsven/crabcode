@@ -206,18 +206,9 @@ impl Provider for OpenAICompatible {
         let is_openrouter = self.provider_name.eq_ignore_ascii_case("openrouter")
             || self.base_url.contains("openrouter");
         if is_openrouter {
-            request_headers.insert(
-                "HTTP-Referer",
-                "https://opencode.ai".parse().unwrap(),
-            );
-            request_headers.insert(
-                "X-Title",
-                "OpenCode".parse().unwrap(),
-            );
-            request_headers.insert(
-                "X-OpenRouter-Title",
-                "OpenCode".parse().unwrap(),
-            );
+            request_headers.insert("HTTP-Referer", "https://opencode.ai".parse().unwrap());
+            request_headers.insert("X-Title", "OpenCode".parse().unwrap());
+            request_headers.insert("X-OpenRouter-Title", "OpenCode".parse().unwrap());
         }
         super::apply_extra_headers(&mut request_headers, &self.default_headers);
         super::apply_extra_headers(&mut request_headers, headers);

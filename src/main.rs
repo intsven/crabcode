@@ -11,6 +11,7 @@ mod command;
 mod completion;
 mod config;
 mod herdr;
+mod import;
 mod input_lag_harness;
 mod jobs;
 mod llm;
@@ -19,8 +20,8 @@ mod maintenance;
 mod mcp;
 mod model;
 mod notify;
-mod persistence;
 mod paste_burst;
+mod persistence;
 mod pr;
 mod prompt;
 mod remote;
@@ -926,6 +927,24 @@ enum Command {
         command: MaintenanceCommand,
     },
 
+    /// Import an opencode session transcript (`opencode export` JSON) into history
+    Import {
+        /// Path to the export JSON, or `-` to read stdin
+        source: String,
+
+        /// Import into this workspace root instead of the session's own directory
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<String>,
+
+        /// Report what would be imported without writing anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Replace an existing session with the same identifier
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Manage MCP servers (list / auth / logout)
     Mcp {
         #[command(subcommand)]
@@ -1077,7 +1096,11 @@ fn launch_remote_serve(request: app::RemoteLaunchRequest) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    crate::logging::set_enabled(args.emit_logs);
+    // Logging is always on: the ring buffer feeds `/logs` and every entry is
+    // appended to a per-session file under `<state>/crabcode/logs/`.
+    // `--emit-logs` is kept for compat but no longer gates anything.
+    let _ = args.emit_logs;
+    crate::logging::set_enabled(true);
     crate::aisdk::log::set_logger(|msg| {
         let _ = crate::logging::log(msg);
     });
@@ -1212,6 +1235,19 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Some(Command::Import {
+            source,
+            workspace,
+            dry_run,
+            force,
+        }) => {
+            return crate::import::run(crate::import::ImportOptions {
+                source: source.clone(),
+                workspace: workspace.clone(),
+                dry_run: *dry_run,
+                force: *force,
+            });
+        }
         Some(Command::Mcp { command }) => {
             let cli = match command {
                 McpCommand::List => crate::mcp::cli::McpCliCommand::List,
@@ -1284,7 +1320,10 @@ async fn main() -> Result<()> {
             println!("TEST_PASTE_SUCCESS: {}", input_text.replace('\n', "\\n"));
             std::process::exit(0);
         } else {
-            eprintln!("TEST_PASTE_FAILURE: expected {:?}, got {:?}", expected, input_text);
+            eprintln!(
+                "TEST_PASTE_FAILURE: expected {:?}, got {:?}",
+                expected, input_text
+            );
             std::process::exit(1);
         }
     }
@@ -1302,7 +1341,10 @@ async fn main() -> Result<()> {
             println!("TEST_PASTE_SUCCESS: {}", input_text.replace('\n', "\\n"));
             std::process::exit(0);
         } else {
-            eprintln!("TEST_PASTE_FAILURE: expected {:?}, got {:?}", expected, input_text);
+            eprintln!(
+                "TEST_PASTE_FAILURE: expected {:?}, got {:?}",
+                expected, input_text
+            );
             std::process::exit(1);
         }
     }
@@ -1875,6 +1917,13 @@ async fn run_event_loop(
     const BACKGROUND_POLL: Duration = Duration::from_millis(100);
     // Discover cross-terminal job changes without forcing animation/redraws.
     const IDLE_POLL: Duration = Duration::from_secs(1);
+    // A pane whose terminal is not focused still animates, but nobody is
+    // looking at it. Redrawing at 25-60fps made every backgrounded session a
+    // continuous screen-update stream into the terminal multiplexer, which is
+    // where the CPU went (and why the whole UI felt slow). 4fps keeps the pane
+    // warm at a fraction of the cost; input still wakes the loop immediately,
+    // and focus regain repaints at full rate on the first tick.
+    const UNFOCUSED_POLL: Duration = Duration::from_millis(250);
 
     let mut needs_redraw = true;
     let mut first_frame_painted = false;
@@ -1910,7 +1959,9 @@ async fn run_event_loop(
         let animation_needed = app.is_animation_running();
         let background_pending = app.has_pending_update_work();
 
-        let base_poll = if animation_needed && app.is_streaming_animation_only() {
+        let base_poll = if !app.is_terminal_focused() {
+            UNFOCUSED_POLL
+        } else if animation_needed && app.is_streaming_animation_only() {
             STREAMING_POLL
         } else if animation_needed {
             FAST_POLL
@@ -2109,7 +2160,10 @@ async fn run_event_loop(
                     needs_redraw = true;
                 }
                 event::Event::FocusGained => {
+                    // Repaint at once: the loop may have been throttled to the
+                    // unfocused cadence while this pane was in the background.
                     app.set_terminal_focused(true);
+                    needs_redraw = true;
                 }
                 event::Event::FocusLost => {
                     app.set_terminal_focused(false);

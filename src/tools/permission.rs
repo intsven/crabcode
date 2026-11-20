@@ -162,6 +162,16 @@ struct ToolCallFingerprint {
     params: String,
 }
 
+/// Consecutive identical tool calls, reset as soon as a different call is seen.
+///
+/// opencode only reacts to a run of repeats, so a call that recurs minutes
+/// apart after unrelated work must not count towards the doom-loop prompt.
+#[derive(Debug, Default)]
+struct DoomLoopState {
+    last: Option<ToolCallFingerprint>,
+    count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentToolPolicies {
     custom: HashMap<String, HashSet<String>>,
@@ -238,7 +248,9 @@ pub struct ToolPermissions {
     workdir: PathBuf,
     always_grants: Arc<RwLock<HashSet<PermissionFingerprint>>>,
     runtime_grants: Arc<RwLock<HashSet<PermissionGrant>>>,
-    call_counts: Arc<RwLock<HashMap<ToolCallFingerprint, usize>>>,
+    doom_loop_state: Arc<RwLock<DoomLoopState>>,
+    /// Skip the repeated-call guard for MCP tools (opencode parity).
+    mcp_opencode_permissions: bool,
     agent_policies: Arc<AgentToolPolicies>,
     permission_rules: Arc<PermissionRules>,
     agent_permission_rules: Arc<HashMap<String, PermissionRules>>,
@@ -252,7 +264,8 @@ impl ToolPermissions {
             workdir: normalize_path(&workdir.into()),
             always_grants: Arc::new(RwLock::new(HashSet::new())),
             runtime_grants: Arc::new(RwLock::new(HashSet::new())),
-            call_counts: Arc::new(RwLock::new(HashMap::new())),
+            doom_loop_state: Arc::new(RwLock::new(DoomLoopState::default())),
+            mcp_opencode_permissions: true,
             agent_policies: Arc::new(AgentToolPolicies::default()),
             permission_rules: Arc::new(Vec::new()),
             agent_permission_rules: Arc::new(HashMap::new()),
@@ -293,6 +306,14 @@ impl ToolPermissions {
 
     pub fn dangerously_skip_permissions(mut self, enabled: bool) -> Self {
         self.dangerously_skip_permissions = enabled;
+        self
+    }
+
+    /// When enabled (default), MCP tools are handled like opencode handles
+    /// them: configured rules still apply, but the repeated-call guard never
+    /// prompts for them.
+    pub fn with_mcp_opencode_permissions(mut self, enabled: bool) -> Self {
+        self.mcp_opencode_permissions = enabled;
         self
     }
 
@@ -338,10 +359,13 @@ impl ToolPermissions {
         params: &Value,
         sender: Option<&ChunkSender>,
     ) -> Result<(), ToolError> {
-        self.preflight_for_call(agent_mode, tool_id, params, None, sender)
+        self.preflight_for_call(agent_mode, tool_id, params, None, sender, false)
             .await
     }
 
+    /// `is_mcp_tool` marks tools served by an MCP server. With
+    /// `mcp_opencode_permissions` enabled those never trip the repeated-call
+    /// guard, matching opencode.
     pub async fn preflight_for_call(
         &self,
         agent_mode: &str,
@@ -349,6 +373,7 @@ impl ToolPermissions {
         params: &Value,
         tool_call_id: Option<&str>,
         sender: Option<&ChunkSender>,
+        is_mcp_tool: bool,
     ) -> Result<(), ToolError> {
         if !self.is_tool_allowed_for_agent(agent_mode, tool_id) {
             return Err(ToolError::Permission(format!(
@@ -442,7 +467,9 @@ impl ToolPermissions {
                 .await;
         }
 
-        let doom_loop_reason = if is_safe_workspace_read_like_action(action) {
+        let skip_doom_loop = is_safe_workspace_read_like_action(action)
+            || (is_mcp_tool && self.mcp_opencode_permissions);
+        let doom_loop_reason = if skip_doom_loop {
             None
         } else {
             self.evaluate_doom_loop(tool_id, params).await
@@ -691,11 +718,17 @@ impl ToolPermissions {
             params: serde_json::to_string(params).unwrap_or_else(|_| params.to_string()),
         };
 
-        let mut call_counts = self.call_counts.write().await;
-        let count = call_counts.entry(key).or_insert(0);
-        *count += 1;
+        let mut state = self.doom_loop_state.write().await;
+        if state.last.as_ref() == Some(&key) {
+            state.count += 1;
+        } else {
+            state.count = 1;
+            state.last = Some(key);
+        }
+        let count = state.count;
+        drop(state);
 
-        if *count >= DOOM_LOOP_THRESHOLD {
+        if count >= DOOM_LOOP_THRESHOLD {
             Some(PermissionReasonKind::DoomLoop)
         } else {
             None
@@ -1476,7 +1509,14 @@ mod tests {
             let tx = tx.clone();
             async move {
                 perms
-                    .preflight_for_call("build", "read", &params, Some("call_123"), Some(&tx))
+                    .preflight_for_call(
+                        "build",
+                        "read",
+                        &params,
+                        Some("call_123"),
+                        Some(&tx),
+                        false,
+                    )
                     .await
             }
         });
@@ -1974,6 +2014,108 @@ mod tests {
         }
 
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_skip_the_doom_loop_guard_by_default() {
+        let perms = ToolPermissions::new("/tmp/workspace");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let params = serde_json::json!({ "query": "same" });
+
+        for _ in 0..5 {
+            assert!(perms
+                .preflight_for_call("build", "server_lookup", &params, None, Some(&tx), true)
+                .await
+                .is_ok());
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_prompt_for_doom_loop_in_strict_mode() {
+        let perms = ToolPermissions::new("/tmp/workspace").with_mcp_opencode_permissions(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let params = serde_json::json!({ "query": "same" });
+
+        for _ in 0..2 {
+            assert!(perms
+                .preflight_for_call("build", "server_lookup", &params, None, Some(&tx), true)
+                .await
+                .is_ok());
+        }
+        assert!(rx.try_recv().is_err());
+
+        let pending = tokio::spawn({
+            let perms = perms.clone();
+            let params = params.clone();
+            let tx = tx.clone();
+            async move {
+                perms
+                    .preflight_for_call("build", "server_lookup", &params, None, Some(&tx), true)
+                    .await
+            }
+        });
+
+        let prompt = match rx.recv().await {
+            Some(ChunkMessage::PermissionRequest(prompt)) => prompt,
+            _ => panic!("Expected permission prompt"),
+        };
+        assert_eq!(prompt.tool_id, "server_lookup");
+        assert!(prompt.reason.contains("repeated the same request"));
+        let _ = prompt.response_tx.send(PermissionResponse::Deny);
+        assert!(pending
+            .await
+            .expect("preflight task should complete")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn doom_loop_only_counts_consecutive_calls() {
+        let perms = ToolPermissions::new("/tmp/workspace");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = serde_json::json!({ "command": "pwd", "workdir": "/tmp/workspace" });
+        let second = serde_json::json!({ "command": "ls", "workdir": "/tmp/workspace" });
+
+        assert!(perms
+            .preflight("build", "bash", &first, Some(&tx))
+            .await
+            .is_ok());
+        assert!(perms
+            .preflight("build", "bash", &first, Some(&tx))
+            .await
+            .is_ok());
+        assert!(perms
+            .preflight("build", "bash", &second, Some(&tx))
+            .await
+            .is_ok());
+        assert!(perms
+            .preflight("build", "bash", &first, Some(&tx))
+            .await
+            .is_ok());
+        assert!(perms
+            .preflight("build", "bash", &first, Some(&tx))
+            .await
+            .is_ok());
+        assert!(rx.try_recv().is_err());
+
+        let pending = tokio::spawn({
+            let perms = perms.clone();
+            let params = first.clone();
+            let tx = tx.clone();
+            async move { perms.preflight("build", "bash", &params, Some(&tx)).await }
+        });
+
+        let prompt = match rx.recv().await {
+            Some(ChunkMessage::PermissionRequest(prompt)) => prompt,
+            _ => panic!("Expected permission prompt"),
+        };
+        assert!(prompt.reason.contains("repeated the same request"));
+        let _ = prompt.response_tx.send(PermissionResponse::Deny);
+        assert!(pending
+            .await
+            .expect("preflight task should complete")
+            .is_err());
     }
 
     #[tokio::test]

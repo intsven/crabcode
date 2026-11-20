@@ -807,8 +807,7 @@ impl HistoryDAO {
                 // persistence::conversions (compaction summaries keep the
                 // context estimate, everything else uses billed usage).
                 let usage = msg.recorded_usage();
-                let is_compaction_summary =
-                    crate::session::compaction::is_compaction_summary(msg);
+                let is_compaction_summary = crate::session::compaction::is_compaction_summary(msg);
                 let tokens_used: i32 = if is_compaction_summary {
                     msg.token_count
                         .map(|count| count.min(i32::MAX as usize) as i32)
@@ -971,6 +970,164 @@ impl HistoryDAO {
         )?;
 
         tx.commit()?;
+
+        Ok(())
+    }
+
+    /// Persist a streaming snapshot in place, rewriting only the suffix that can
+    /// still change.
+    ///
+    /// [`Self::replace_messages`] deletes and re-inserts the whole transcript,
+    /// which on a long session means rewriting thousands of untouched rows every
+    /// 250 ms while the agent loops. Only the messages of the running turn can
+    /// change (the assistant reply grows, tool results attach to it), so this
+    /// upserts exactly that suffix and leaves the immutable prefix alone.
+    ///
+    /// Returns `Ok(false)` when the stored transcript cannot be derived from
+    /// `from_index` -- the transcript shrank in memory, so an upsert would leave
+    /// the removed rows behind -- and the caller must fall back to
+    /// [`Self::replace_messages`].
+    ///
+    /// Aggregates are recomputed from the stored rows instead of accumulated, so
+    /// rewriting a row in place never double counts its tokens or cost.
+    pub fn upsert_messages_from(
+        &self,
+        session_id: i64,
+        messages: &[crate::session::types::Message],
+        from_index: usize,
+    ) -> Result<bool> {
+        let stored: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+
+        if stored as usize > messages.len() {
+            return Ok(false);
+        }
+
+        // Never trust the caller's index blindly: whatever the database does not
+        // hold yet has to be written too, or the suffix would start mid-history.
+        let start = from_index.min(stored as usize);
+
+        let tx = self.conn.unchecked_transaction()?;
+
+        if start < messages.len() {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO messages (
+                     id, session_id, role, parts, timestamp, tokens_used, model, provider, agent_mode, duration_ms,
+                     t0_ms, t1_ms, tn_ms, output_tokens, input_tokens, cache_read_tokens,
+                     cache_write_tokens, cost, usage_authoritative, tokens_per_sec
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            )?;
+
+            for msg in messages.iter().skip(start) {
+                let parts_json = serde_json::to_string(&msg.parts)?;
+
+                let role = match msg.role {
+                    crate::session::types::MessageRole::User => "user",
+                    crate::session::types::MessageRole::Assistant => "assistant",
+                    crate::session::types::MessageRole::System => "system",
+                    crate::session::types::MessageRole::Tool => "tool",
+                };
+                let timestamp = msg
+                    .timestamp
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let usage = msg.recorded_usage();
+                let is_compaction_summary = crate::session::compaction::is_compaction_summary(msg);
+                let tokens_used: i32 = if is_compaction_summary {
+                    msg.token_count
+                        .map(|count| count.min(i32::MAX as usize) as i32)
+                        .unwrap_or(0)
+                } else {
+                    usage
+                        .map(|usage| usage.tokens().min(i32::MAX as u64) as i32)
+                        .or(msg.token_count.map(|c| c as i32))
+                        .unwrap_or(0)
+                };
+                let cost = msg.usage_cost();
+
+                insert.execute(params![
+                    &msg.id,
+                    session_id,
+                    role,
+                    &parts_json,
+                    timestamp,
+                    tokens_used,
+                    msg.model.as_deref(),
+                    msg.provider.as_deref(),
+                    msg.agent_mode.as_deref(),
+                    msg.duration_ms.map(|d| d as i64).unwrap_or(0),
+                    msg.t0_ms.map(|v| v as i64),
+                    msg.t1_ms.map(|v| v as i64),
+                    msg.tn_ms.map(|v| v as i64),
+                    msg.output_tokens,
+                    msg.input_tokens,
+                    msg.cache_read_tokens,
+                    msg.cache_write_tokens,
+                    cost,
+                    msg.usage_authoritative,
+                    msg.tokens_per_sec,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+
+        let latest = messages
+            .last()
+            .and_then(|msg| msg.timestamp.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs() as i64)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        self.refresh_session_aggregates(session_id, latest)?;
+
+        Ok(true)
+    }
+
+    /// Recompute a session's token/cost aggregates from its stored rows.
+    ///
+    /// Streaming snapshots rewrite individual rows in place, so accumulating
+    /// per-insert deltas would double count them. A SUM over the session's rows
+    /// is always correct and costs one scan.
+    fn refresh_session_aggregates(&self, session_id: i64, updated_at: i64) -> Result<()> {
+        let (total_tokens, total_cost): (i64, f64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(cost), 0.0)
+               FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let session = self.get_session(session_id)?;
+        let total_time_sec = session
+            .as_ref()
+            .map(|session| (updated_at - session.created_at).max(0) as f64)
+            .unwrap_or(0.0);
+        let avg_tokens_per_sec = if total_time_sec > 0.0 {
+            total_tokens as f64 / total_time_sec
+        } else {
+            0.0
+        };
+
+        self.conn.execute(
+            "UPDATE sessions
+               SET total_tokens = ?1,
+                   total_cost = ?2,
+                   total_time_sec = ?3,
+                   avg_tokens_per_sec = ?4,
+                   updated_at = ?5
+               WHERE id = ?6",
+            params![
+                total_tokens,
+                total_cost,
+                total_time_sec,
+                avg_tokens_per_sec,
+                updated_at,
+                session_id
+            ],
+        )?;
 
         Ok(())
     }

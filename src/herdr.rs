@@ -745,7 +745,10 @@ mod tests {
         // not exist.
         assert_eq!(channel_alias("crabcode-20261021-1524"), Some("crabnew"));
         assert_eq!(channel_alias("crabcode-20261021-1524-2"), Some("crabnew"));
-        assert_eq!(channel_alias("crabcode-unii-20261021-1524"), Some("crabunii"));
+        assert_eq!(
+            channel_alias("crabcode-unii-20261021-1524"),
+            Some("crabunii")
+        );
         assert_eq!(
             channel_alias("crabcode-unii-20261021-1524-2"),
             Some("crabunii")

@@ -20,6 +20,7 @@ pub enum WhichKeyAction {
     ShowTimeline,
     /// Ctrl+X opens WhichKey; bind `j` here for jobs (don't steal Ctrl+X).
     ShowJobs,
+    ShowLogs,
     ToggleThinking,
     RecallPending,
     GoChild,
@@ -98,6 +99,11 @@ impl WhichKeyState {
                 key: "j".to_string(),
                 description: "Jobs (background/interactive)".to_string(),
                 target: BindingTarget::Action(WhichKeyAction::ShowJobs),
+            },
+            KeyBinding {
+                key: "o".to_string(),
+                description: "Logs viewer (errors/warnings/debug)".to_string(),
+                target: BindingTarget::Action(WhichKeyAction::ShowLogs),
             },
             KeyBinding {
                 key: "q".to_string(),

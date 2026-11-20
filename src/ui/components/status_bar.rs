@@ -8,6 +8,7 @@ pub struct StatusBar {
     pub branch: Option<String>,
     pub agent: String,
     pub model: String,
+    pub auto_continue: bool,
 }
 
 impl StatusBar {
@@ -17,6 +18,7 @@ impl StatusBar {
         branch: Option<String>,
         agent: String,
         model: String,
+        auto_continue: bool,
     ) -> Self {
         Self {
             version,
@@ -24,6 +26,7 @@ impl StatusBar {
             branch,
             agent,
             model,
+            auto_continue,
         }
     }
 
@@ -59,12 +62,18 @@ impl StatusBar {
             ));
         }
 
-        let right_spans = vec![Span::styled(
+        let mut right_spans = vec![Span::styled(
             &self.version,
             Style::default()
                 .fg(colors.text_weak)
                 .add_modifier(Modifier::DIM),
         )];
+        if self.auto_continue {
+            right_spans.push(Span::styled(
+                " auto-continue",
+                Style::default().fg(colors.secondary),
+            ));
+        }
 
         let line = Line::from(left_spans);
         f.render_widget(line, area);
@@ -93,6 +102,7 @@ mod tests {
             Some("main".to_string()),
             "PLAN".to_string(),
             "nano-gpt".to_string(),
+            false,
         );
         assert_eq!(status_bar.version, "0.1.0");
         assert_eq!(status_bar.cwd, "/home/user/projects/crabcode");
@@ -109,6 +119,7 @@ mod tests {
             None,
             "BUILD".to_string(),
             "z-ai".to_string(),
+            false,
         );
         assert_eq!(status_bar.branch, None);
         assert_eq!(status_bar.agent, "BUILD");
@@ -123,6 +134,7 @@ mod tests {
             None,
             "PLAN".to_string(),
             "nano-gpt".to_string(),
+            false,
         );
         assert!(status_bar.branch.is_none());
     }

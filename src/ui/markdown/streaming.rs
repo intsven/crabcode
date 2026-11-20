@@ -117,7 +117,10 @@ fn is_list_item_line(trimmed: &str) -> bool {
 
 /// Whether a line starts an ordered list item.
 fn is_ordered_list_item_line(trimmed: &str) -> bool {
-    let digits = trimmed.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+    let digits = trimmed
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
     digits > 0 && trimmed[digits..].starts_with(". ")
 }
 
@@ -283,11 +286,7 @@ impl SimpleStreamingRenderer {
             if index < self.committed_blocks.len() {
                 continue;
             }
-            let lines = render_markdown(
-                &self.content[block.start..block.end],
-                max_width,
-                colors,
-            );
+            let lines = render_markdown(&self.content[block.start..block.end], max_width, colors);
             if self.committed_line_count > 0 {
                 // The empty line that separates two blocks.
                 self.cached_lines.push(Line::default());
@@ -362,7 +361,10 @@ fn split_blocks(content: &str) -> Vec<Block> {
             if open_list.is_none() {
                 // The block ends before the blank line.
                 if let Some(start) = block_start.take() {
-                    blocks.push(Block { start, end: block_end });
+                    blocks.push(Block {
+                        start,
+                        end: block_end,
+                    });
                 }
             }
             // A blank line inside a list does not end it: the next line
@@ -380,7 +382,10 @@ fn split_blocks(content: &str) -> Vec<Block> {
         } else if open_list.is_some() && !continues_list {
             // The list ended before this line.
             let start = block_start.take().expect("block start");
-            blocks.push(Block { start, end: block_end });
+            blocks.push(Block {
+                start,
+                end: block_end,
+            });
             block_start = Some(line_start);
         }
         block_end = trim_line_break(offset, line);
@@ -397,7 +402,10 @@ fn split_blocks(content: &str) -> Vec<Block> {
     }
 
     if let Some(start) = block_start {
-        blocks.push(Block { start, end: block_end });
+        blocks.push(Block {
+            start,
+            end: block_end,
+        });
     }
 
     blocks
@@ -1164,7 +1172,6 @@ mod tests {
         assert_eq!(&content[blocks[0].start..blocks[0].end], "1. a");
         assert_eq!(&content[blocks[1].start..blocks[1].end], "- b");
     }
-
 
     #[test]
     fn test_render_markdown_basic() {

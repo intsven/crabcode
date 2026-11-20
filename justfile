@@ -75,7 +75,7 @@ devdocs:
     gittydocs dev _docs
 
 log:
-    tail -f app.log
+    tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/crabcode/logs"/session-*.log
 
 sync_readme:
     cp README.md npm/README.md

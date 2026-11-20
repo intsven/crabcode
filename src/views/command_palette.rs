@@ -27,6 +27,7 @@ pub enum CommandPaletteAppAction {
     OpenSkillsDialog,
     OpenMcpDialog,
     OpenJobs,
+    OpenLogs,
     RecallPending,
 }
 
@@ -219,6 +220,7 @@ fn action_for_item(item: &DialogItem) -> CommandPaletteAction {
                 CommandPaletteAction::RunAppAction(CommandPaletteAppAction::OpenMcpDialog)
             }
             "open-jobs" => CommandPaletteAction::RunAppAction(CommandPaletteAppAction::OpenJobs),
+            "open-logs" => CommandPaletteAction::RunAppAction(CommandPaletteAppAction::OpenLogs),
             "edit-pending" => {
                 CommandPaletteAction::RunAppAction(CommandPaletteAppAction::RecallPending)
             }
@@ -501,6 +503,21 @@ fn core_palette_items(
             "View and toggle configured MCP servers",
             None,
             &["mcp", "model context protocol", "servers"],
+        ),
+    );
+
+    items.insert(
+        items
+            .iter()
+            .position(|item| item.group == "Application")
+            .unwrap_or(items.len()),
+        app_action_item(
+            "open-logs",
+            "Logs Viewer",
+            "Application",
+            "View errors, warnings, and debug logs with level filters",
+            Some("ctrl+l"),
+            &["logs", "errors", "warnings", "debug", "log file"],
         ),
     );
 

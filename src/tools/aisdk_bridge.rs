@@ -145,6 +145,7 @@ pub async fn convert_to_aisdk_tools(
                     return Err(err);
                 }
 
+                let is_mcp_tool = handler.mcp_server().is_some();
                 if let Err(e) = permissions
                     .preflight_for_call(
                         &agent_mode,
@@ -152,6 +153,7 @@ pub async fn convert_to_aisdk_tools(
                         &input,
                         Some(&call_id),
                         sender.as_ref(),
+                        is_mcp_tool,
                     )
                     .await
                 {

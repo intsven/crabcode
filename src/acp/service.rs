@@ -1790,6 +1790,9 @@ impl AcpService {
                 .set_session_status(session_id, status, failed.as_deref())
                 .map_err(|_| internal_error())?;
             persist_result.map_err(|_| internal_error())?;
+            if let Some(error) = failed.as_deref() {
+                crate::emit_error!("LLM failure in session {}: {}", session_id, error);
+            }
         }
         if assistant.was_interrupted {
             return Ok(PromptResponse::new(StopReason::Cancelled));
@@ -2143,6 +2146,7 @@ fn configured_tool_permissions(cwd: &Path, config: &LoadedConfig) -> crate::tool
         .with_agent_policies(policies)
         .with_permission_rules(config.merged_config.permission_rules.clone())
         .with_agent_permission_rules(config.merged_config.agent_registry.permission_rules_map())
+        .with_mcp_opencode_permissions(config.merged_config.mcp_permissions.is_opencode())
 }
 
 fn tool_permissions(session: &AcpSession) -> crate::tools::ToolPermissions {

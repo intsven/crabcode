@@ -570,6 +570,34 @@
       "description": "Deprecated: use fileActions.open. Retained for compatibility; a valid fileActions.open replaces this entire configuration."
     },
     "mcp": true,
+    "mcp_permissions": {
+      "description": "How permission prompts treat MCP tools. \"opencode\" (default) allows them unless a permission rule says ask/deny and never applies the repeated-call guard; \"strict\" keeps crabcode's historical doom-loop prompt for the third identical call. true/false are accepted as aliases for the two modes.",
+      "anyOf": [
+        {
+          "enum": [
+            "opencode",
+            "strict"
+          ]
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "mcpPermissions": {
+      "description": "Alias for mcp_permissions.",
+      "anyOf": [
+        {
+          "enum": [
+            "opencode",
+            "strict"
+          ]
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
     "model": {
       "type": [
         "string",

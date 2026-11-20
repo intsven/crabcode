@@ -52,6 +52,7 @@ impl ConfigRuntime {
             .with_global_tool_config(merged.tools.clone())
             .with_permission_rules(permission_rules)
             .with_agent_permission_rules(merged.agent_registry.permission_rules_map())
+            .with_mcp_opencode_permissions(merged.mcp_permissions.is_opencode())
             .dangerously_skip_permissions(options.dangerously_skip_permissions);
 
         let discovery = Discovery::new_with_config(

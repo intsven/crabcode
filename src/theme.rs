@@ -1046,10 +1046,7 @@ mod tests {
         )
         .unwrap();
         let c = opaque.get_colors(true);
-        assert_eq!(
-            c.diff_add_bg,
-            ratatui::style::Color::Rgb(0x1F, 0x3D, 0x24)
-        );
+        assert_eq!(c.diff_add_bg, ratatui::style::Color::Rgb(0x1F, 0x3D, 0x24));
         assert_eq!(
             c.diff_remove_bg,
             ratatui::style::Color::Rgb(0x3D, 0x1F, 0x24)
@@ -1066,7 +1063,10 @@ mod tests {
         .unwrap();
         let c = t.get_colors(true);
         assert_eq!(c.diff_add_bg, ratatui::style::Color::Rgb(0xA3, 0xBE, 0x8C));
-        assert_eq!(c.diff_remove_bg, ratatui::style::Color::Rgb(0xBF, 0x61, 0x6A));
+        assert_eq!(
+            c.diff_remove_bg,
+            ratatui::style::Color::Rgb(0xBF, 0x61, 0x6A)
+        );
     }
 
     #[test]

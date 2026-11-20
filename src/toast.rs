@@ -131,6 +131,17 @@ impl ToastManager {
     }
 
     pub fn add(&mut self, toast: Toast) {
+        // Mirror user-visible problems into the log ring + per-session file
+        // so `/logs` can show them after the toast expires.
+        match toast.level {
+            ToastLevel::Error => {
+                let _ = crate::logging::error(toast.message());
+            }
+            ToastLevel::Warning => {
+                let _ = crate::logging::warn(toast.message());
+            }
+            ToastLevel::Info | ToastLevel::Success => {}
+        }
         self.toasts.push_back(toast);
         while self.toasts.len() > MAX_QUEUED_TOASTS {
             let _ = self.toasts.pop_front();

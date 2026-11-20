@@ -908,6 +908,51 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Persist a streaming snapshot without rewriting the immutable prefix.
+    ///
+    /// `from_index` is the first message of the running turn: only messages from
+    /// there on can still change. Returns `Ok(false)` when the stored transcript
+    /// cannot be derived that way (it shrank in memory), so the caller falls back
+    /// to [`Self::replace_session_messages`].
+    pub fn sync_session_messages_from(
+        &mut self,
+        session_id: &str,
+        messages: &[crate::session::types::Message],
+        from_index: usize,
+    ) -> Result<bool, SessionError> {
+        if !self.sessions.contains_key(session_id) {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+
+        if let Some(ref dao) = self.history_dao {
+            if let Some(db_id) = self.id_mapping.get(session_id) {
+                let applied = dao
+                    .upsert_messages_from(*db_id, messages, from_index)
+                    .map_err(|e| SessionError::PersistenceError(e.to_string()))?;
+                if !applied {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let session = self
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
+        // Mirror the turn suffix in memory, so the manager's transcript keeps the
+        // tool rows the streaming loop appended without cloning the whole prefix.
+        if session.messages.len() == from_index && from_index <= messages.len() {
+            session.messages.extend_from_slice(&messages[from_index..]);
+        } else {
+            session.messages = messages.to_vec();
+        }
+        session.updated_at = SystemTime::now();
+        self.message_counts
+            .insert(session_id.to_string(), session.messages.len());
+
+        Ok(true)
+    }
+
     pub fn set_session_status(
         &mut self,
         id: &str,

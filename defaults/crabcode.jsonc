@@ -57,6 +57,7 @@
   // "provider": { ... },
   // "command": { ... },
   // "permission": { ... },
+  // "mcp_permissions": "opencode", // or "strict" (default: opencode)
   // "compaction": { ... },
   // "watcher": { ... },
   // "default_agent": "...",

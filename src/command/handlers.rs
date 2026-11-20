@@ -27,6 +27,21 @@ pub fn handle_status<'a>(
     })
 }
 
+pub fn handle_logs<'a>(
+    parsed: &'a ParsedCommand,
+    _sm: &'a mut SessionManager,
+) -> Pin<Box<dyn std::future::Future<Output = CommandResult> + Send + 'a>> {
+    Box::pin(async move {
+        if !parsed.args.is_empty() {
+            return CommandResult::Error(
+                "This command only opens the logs viewer. Usage: /logs".to_string(),
+            );
+        }
+
+        CommandResult::Success(String::new())
+    })
+}
+
 pub fn handle_title<'a>(
     parsed: &'a ParsedCommand,
     _sm: &'a mut SessionManager,
@@ -712,6 +727,22 @@ pub fn handle_compact_mode<'a>(
     })
 }
 
+pub fn handle_auto_continue<'a>(
+    parsed: &'a ParsedCommand,
+    _sm: &'a mut SessionManager,
+) -> Pin<Box<dyn std::future::Future<Output = CommandResult> + Send + 'a>> {
+    let args = parsed.args.clone();
+
+    Box::pin(async move {
+        if !args.is_empty() {
+            return CommandResult::Error("Usage: /auto-continue".to_string());
+        }
+
+        // The app intercepts /auto-continue to toggle the App.auto_continue flag.
+        CommandResult::Success(String::new())
+    })
+}
+
 pub fn handle_btw<'a>(
     parsed: &'a ParsedCommand,
     _sm: &'a mut SessionManager,
@@ -1116,6 +1147,16 @@ pub fn register_all_commands(registry: &mut Registry) {
     });
 
     registry.register(Command {
+        name: "auto-continue".to_string(),
+        description:
+            "Toggle auto-continue (re-submit turn when output lacks TASK_DONE_AND_VERIFIED)"
+                .to_string(),
+        handler: handle_auto_continue,
+        hidden_tokens: vec![],
+        chat_only: true,
+    });
+
+    registry.register(Command {
         name: "btw".to_string(),
         description: "Ask a side question without interrupting the current task".to_string(),
         handler: handle_btw,
@@ -1151,6 +1192,14 @@ pub fn register_all_commands(registry: &mut Registry) {
         name: "mcp".to_string(),
         description: "List MCP servers (/mcp auth <name> to authenticate)".to_string(),
         handler: handle_mcp,
+        hidden_tokens: vec![],
+        chat_only: false,
+    });
+
+    registry.register(Command {
+        name: "logs".to_string(),
+        description: "View error/warning/debug logs".to_string(),
+        handler: handle_logs,
         hidden_tokens: vec![],
         chat_only: false,
     });
@@ -1802,9 +1851,10 @@ mod tests {
     async fn test_registry_has_all_commands() {
         let registry = create_registry();
         let names = registry.get_command_names();
-        assert_eq!(names.len(), 23);
+        assert_eq!(names.len(), 25);
         assert!(names.contains(&"btw".to_string()));
         assert!(names.contains(&"exit".to_string()));
+        assert!(names.contains(&"logs".to_string()));
         assert!(names.contains(&"sessions".to_string()));
         assert!(names.contains(&"new".to_string()));
         assert!(names.contains(&"connect".to_string()));
@@ -1824,6 +1874,7 @@ mod tests {
         assert!(names.contains(&"title".to_string()));
         assert!(names.contains(&"variants".to_string()));
         assert!(names.contains(&"status".to_string()));
+        assert!(names.contains(&"auto-continue".to_string()));
         assert!(registry.is_chat_only("compact"));
         assert!(registry.is_chat_only("fork"));
         assert!(!registry.is_chat_only("btw"));

@@ -134,7 +134,10 @@ fn epoch_to_utc_string(secs: u64) -> String {
     let hours = rem / 3600;
     let minutes = (rem % 3600) / 60;
     let (year, month, day) = days_to_ymd(days);
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}Z", year, month, day, hours, minutes)
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+        year, month, day, hours, minutes
+    )
 }
 
 fn days_to_ymd(mut days: u64) -> (u32, u32, u32) {

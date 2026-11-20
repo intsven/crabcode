@@ -642,6 +642,25 @@ pub enum FormatterConfig {
     Command(String),
 }
 
+/// How permission prompts treat MCP (and other dynamically registered) tools.
+///
+/// `Opencode` mirrors opencode: those tools are allowed unless `permission`
+/// config says otherwise, and the repeated-call (`doom_loop`) guard is not
+/// applied to them. `Strict` keeps crabcode's historical behaviour, where the
+/// third identical call prompts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpPermissionMode {
+    #[default]
+    Opencode,
+    Strict,
+}
+
+impl McpPermissionMode {
+    pub fn is_opencode(self) -> bool {
+        matches!(self, Self::Opencode)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTimeout {
     Millis(u64),
@@ -669,12 +688,18 @@ pub struct MergedConfig {
     pub editor: EditorConfig,
     pub websearch: WebsearchConfig,
     pub mcp: McpConfig,
+    /// How MCP tools are permission-checked. Defaults to opencode parity.
+    pub mcp_permissions: McpPermissionMode,
     pub instructions: Vec<String>,
     pub tools: HashMap<String, bool>,
     pub compaction: CompactionConfig,
     pub unii: UniiConfig,
     pub watcher: WatcherConfig,
     pub formatter: HashMap<String, FormatterConfig>,
+    /// When enabled, the model turn is re-submitted automatically after a
+    /// random 1-5s delay if the last assistant output does not contain
+    /// `TASK_DONE_AND_VERIFIED`.
+    pub auto_continue: bool,
 }
 
 impl MergedConfig {
@@ -1584,6 +1609,10 @@ fn parse_merged_config(merged: &Value, diagnostics: &mut ConfigDiagnostics) -> M
         .unwrap_or_else(|| parse_editor(obj.get("editor"), diagnostics));
     out.websearch = parse_websearch(obj.get("websearch"), diagnostics);
     out.mcp = parse_mcp(obj.get("mcp"), diagnostics);
+    out.mcp_permissions = parse_mcp_permission_mode(
+        obj.get("mcp_permissions")
+            .or_else(|| obj.get("mcpPermissions")),
+    );
     out.instructions = obj
         .get("instructions")
         .and_then(Value::as_array)
@@ -1654,7 +1683,25 @@ fn parse_merged_config(merged: &Value, diagnostics: &mut ConfigDiagnostics) -> M
         })
         .collect();
 
+    out.auto_continue = obj
+        .get("auto_continue")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     out
+}
+
+/// `mcp_permissions` accepts `"opencode"` (default) or `"strict"`, and the
+/// booleans `true`/`false` as aliases for those two modes.
+fn parse_mcp_permission_mode(value: Option<&Value>) -> McpPermissionMode {
+    match value {
+        Some(Value::Bool(false)) => McpPermissionMode::Strict,
+        Some(Value::String(mode)) => match mode.trim().to_ascii_lowercase().as_str() {
+            "strict" | "crabcode" | "legacy" => McpPermissionMode::Strict,
+            _ => McpPermissionMode::Opencode,
+        },
+        _ => McpPermissionMode::Opencode,
+    }
 }
 
 fn parse_mcp(value: Option<&Value>, diagnostics: &mut ConfigDiagnostics) -> McpConfig {
@@ -3115,6 +3162,23 @@ mod tests {
             config.small_model.as_deref(),
             Some("anthropic/claude-haiku")
         );
+    }
+
+    #[test]
+    fn mcp_permissions_default_to_opencode_parity() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(&json!({}), &mut diagnostics);
+        assert_eq!(config.mcp_permissions, McpPermissionMode::Opencode);
+
+        let config = parse_merged_config(&json!({ "mcp_permissions": "strict" }), &mut diagnostics);
+        assert_eq!(config.mcp_permissions, McpPermissionMode::Strict);
+
+        let config = parse_merged_config(&json!({ "mcpPermissions": false }), &mut diagnostics);
+        assert_eq!(config.mcp_permissions, McpPermissionMode::Strict);
+
+        let config =
+            parse_merged_config(&json!({ "mcp_permissions": "opencode" }), &mut diagnostics);
+        assert_eq!(config.mcp_permissions, McpPermissionMode::Opencode);
     }
 
     #[test]

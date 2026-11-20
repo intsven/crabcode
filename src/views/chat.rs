@@ -105,6 +105,9 @@ pub struct ChatState {
     pub chat: Chat,
     pub wave_spinner: WaveSpinner,
     pub compact_mode: bool,
+    /// Whether auto-continue is enabled (re-submits the turn when the last
+    /// assistant output lacks TASK_DONE_AND_VERIFIED).
+    pub auto_continue: bool,
     /// Index of the most recent user message that has scrolled past the top
     /// of the viewport, shown as a sticky message in compact mode.
     pub sticky_message_index: Option<usize>,
@@ -133,11 +136,17 @@ pub struct SubagentTabs {
 }
 
 impl ChatState {
-    pub fn new(chat: Chat, agent_color: ratatui::style::Color, compact_mode: bool) -> Self {
+    pub fn new(
+        chat: Chat,
+        agent_color: ratatui::style::Color,
+        compact_mode: bool,
+        auto_continue: bool,
+    ) -> Self {
         Self {
             chat,
             wave_spinner: WaveSpinner::with_speed(agent_color, 40),
             compact_mode,
+            auto_continue,
             sticky_message_index: None,
             last_chat_area: None,
             sticky_click_target: None,
@@ -145,9 +154,15 @@ impl ChatState {
     }
 }
 
-pub fn init_chat(chat: Chat, agent: &str, colors: &ThemeColors, compact_mode: bool) -> ChatState {
+pub fn init_chat(
+    chat: Chat,
+    agent: &str,
+    colors: &ThemeColors,
+    compact_mode: bool,
+    auto_continue: bool,
+) -> ChatState {
     let agent_color = crate::theme::agent_color(agent, colors);
-    ChatState::new(chat, agent_color, compact_mode)
+    ChatState::new(chat, agent_color, compact_mode, auto_continue)
 }
 
 pub fn agent_color_for_tab(agent_index: usize, colors: &ThemeColors) -> ratatui::style::Color {
@@ -553,7 +568,14 @@ pub fn render_chat(
             above_status_chunks[6],
         );
 
-        let status_bar = StatusBar::new(version, cwd, branch, agent, model_display);
+        let status_bar = StatusBar::new(
+            version,
+            cwd,
+            branch,
+            agent,
+            model_display,
+            chat_state.auto_continue,
+        );
         status_bar.render(f, main_chunks[1], colors);
         if find_bar.is_active() {
             find_bar.set_match_status(
@@ -666,7 +688,14 @@ pub fn render_chat(
         above_status_chunks[6],
     );
 
-    let status_bar = StatusBar::new(version, cwd, branch, agent, model_display);
+    let status_bar = StatusBar::new(
+        version,
+        cwd,
+        branch,
+        agent,
+        model_display,
+        chat_state.auto_continue,
+    );
     status_bar.render(f, main_chunks[1], colors);
 
     if find_bar.is_active() {
@@ -2549,6 +2578,7 @@ mod tests {
             compact_mode: true,
             sticky_message_index: None,
             sticky_click_target: None,
+            auto_continue: false,
             last_chat_area: None,
         };
         // Sticky appears for a prior user once its body leaves the top, even with
@@ -2711,6 +2741,7 @@ mod tests {
             compact_mode: true,
             sticky_message_index: None,
             sticky_click_target: None,
+            auto_continue: false,
             last_chat_area: None,
         };
         chat_state.chat.autoscroll_enabled = false;
@@ -2882,6 +2913,7 @@ mod tests {
             compact_mode: false,
             sticky_message_index: None,
             sticky_click_target: None,
+            auto_continue: false,
             last_chat_area: None,
         };
         let mut input = Input::new();
@@ -3143,6 +3175,7 @@ mod tests {
             compact_mode: false,
             sticky_message_index: None,
             sticky_click_target: None,
+            auto_continue: false,
             last_chat_area: None,
         };
         let mut input = Input::new();

@@ -833,6 +833,17 @@ pub async fn stream_llm_with_cancellation(
         }
     }
 
+    if aisdk_tools.len() > 128 {
+        let dropped = aisdk_tools.len() - 128;
+        aisdk_tools.truncate(128);
+        send_warning(
+            &sender,
+            format!(
+                "Provider limits tools to 128; dropped {} tool(s) (MCP/extra tools may be unavailable).",
+                dropped
+            ),
+        );
+    }
     let message_count = aisdk_messages.len();
     let tool_count = aisdk_tools.len();
     let primary_log_context = StreamLogContext::new(
