@@ -244,39 +244,43 @@ impl TurnRequest {
         });
 
         // The view, and the turn.
-        let messages = match crate::session::unii::context_for(
-            &session,
-            &history,
-            crate::session::unii::TAIL,
-        )
-        .await
-        {
-            Some(context) => context.messages,
-            // The summaries are not written: the turn goes with what the
-            // session has, bounded. The whole chat must not go out just
-            // because the memory is behind; the next turn has the view.
-            None => {
-                let fallback =
-                    crate::session::unii::bounded_fallback(&history, crate::session::unii::TAIL);
-                crate::emit_log!(
-                    "[unii] no view yet: sending the last {} of {} messages",
-                    fallback.len(),
-                    history.len()
-                );
-                // Say it in the chat: a turn that silently drops history
-                // looks like a model that forgot, not a memory catching up.
-                crate::llm::client::send_warning(
-                        &sender,
-                        format!(
-                            "Unii memory is behind: this turn sends the newest {} of {} messages. \
-                             The summaries are written in the background; /unii shows the catch-up.",
-                            fallback.len(),
-                            history.len()
-                        ),
+        let messages =
+            match crate::session::unii::context_for(&session, &history, crate::session::unii::TAIL)
+                .await
+            {
+                Some(context) => context.messages,
+                // The summaries are not written: the turn goes with what the
+                // session has, bounded. The whole chat must not go out just
+                // because the memory is behind; the next turn has the view.
+                None => {
+                    let fallback = crate::session::unii::bounded_fallback(
+                        &history,
+                        crate::session::unii::TAIL,
                     );
-                fallback
-            }
-        };
+                    crate::emit_log!(
+                        "[unii] no view yet: sending the last {} of {} messages",
+                        fallback.len(),
+                        history.len()
+                    );
+                    // Say it in the chat: a turn that silently drops history
+                    // looks like a model that forgot, not a memory catching up.
+                    // A turn already cancelled sends nothing, and nothing is
+                    // dropped when the whole chat fits.
+                    if !cancel_token.is_cancelled() && fallback.len() < history.len() {
+                        crate::llm::client::send_warning(
+                            &sender,
+                            format!(
+                                "Unii memory is behind: this turn sends the newest {} of {} \
+                                 messages. The summaries are written in the background; \
+                                 /unii shows the catch-up.",
+                                fallback.len(),
+                                history.len()
+                            ),
+                        );
+                    }
+                    fallback
+                }
+            };
 
         self.run(messages, sender, cancel_token).await;
     }
