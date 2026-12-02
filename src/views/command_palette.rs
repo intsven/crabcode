@@ -279,6 +279,12 @@ fn core_palette_items(
             "Summarize this session to reduce context",
         ),
         (
+            "unii",
+            "Unii Memory",
+            "Workspace",
+            "Show the memory status: on/off, tree, view",
+        ),
+        (
             "fork",
             "Fork Session",
             "Workspace",

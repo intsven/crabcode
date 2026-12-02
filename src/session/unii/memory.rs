@@ -140,6 +140,27 @@ pub struct Node {
     pub size: usize,
 }
 
+/// What the tree holds, and how much of it the model can already read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// The messages logged.
+    pub entries: usize,
+    /// The nodes built, at every level.
+    pub nodes: usize,
+    /// The messages summarized (their own line built).
+    pub summarized: usize,
+    /// The lines of the view.
+    pub view_lines: usize,
+    /// The lines of the view that are built.
+    pub view_built: usize,
+    /// The bytes those built lines take.
+    pub view_bytes: usize,
+    /// The most bytes a view may hold.
+    pub high: usize,
+    /// How many summaries may run at once.
+    pub jobs: usize,
+}
+
 /// A view: the nodes it holds, the bytes they take, and whether it is
 /// mid-batch.
 #[derive(Clone, Debug, Default)]
@@ -675,6 +696,35 @@ impl Memory {
             }
         }
         self.log.len()
+    }
+
+    /// What the tree holds, for `/unii status`.
+    pub fn stats(&self) -> Stats {
+        let summarized = (0..self.log.len())
+            .filter(|i| self.built(Part::new(0, *i as u64)))
+            .count();
+        let built: Vec<Part> = self
+            .view
+            .parts
+            .iter()
+            .copied()
+            .filter(|part| self.built(*part))
+            .collect();
+        Stats {
+            entries: self.log.len(),
+            nodes: self.nodes.len(),
+            summarized,
+            view_lines: self.view.parts.len(),
+            view_built: built.len(),
+            view_bytes: built.iter().map(|part| self.size_of(*part)).sum(),
+            high: self.high,
+            jobs: self.jobs,
+        }
+    }
+
+    /// Re-measure both views, after their limits changed.
+    pub fn refit(&mut self) {
+        self.fit();
     }
 
     /// The view the model sees: the nodes covering the chat to `end`, oldest

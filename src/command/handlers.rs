@@ -695,6 +695,24 @@ pub fn handle_timeline<'a>(
     })
 }
 
+pub fn handle_unii<'a>(
+    parsed: &'a ParsedCommand,
+    sm: &'a mut SessionManager,
+) -> Pin<Box<dyn std::future::Future<Output = CommandResult> + Send + 'a>> {
+    let args = parsed.args.clone();
+
+    Box::pin(async move {
+        if args.iter().any(|arg| arg != "status") {
+            return CommandResult::Error("Usage: /unii [status]".to_string());
+        }
+        let Some(session_id) = sm.get_current_session_id().cloned() else {
+            return CommandResult::Error("No active session".to_string());
+        };
+
+        CommandResult::Success(crate::session::unii::status_report(&session_id))
+    })
+}
+
 pub fn handle_compact<'a>(
     parsed: &'a ParsedCommand,
     _sm: &'a mut SessionManager,
@@ -1134,6 +1152,14 @@ pub fn register_all_commands(registry: &mut Registry) {
         name: "compact".to_string(),
         description: "Summarize this session to reduce context".to_string(),
         handler: handle_compact,
+        hidden_tokens: vec![],
+        chat_only: true,
+    });
+
+    registry.register(Command {
+        name: "unii".to_string(),
+        description: "Show the Unii memory status (on/off, tree, view)".to_string(),
+        handler: handle_unii,
         hidden_tokens: vec![],
         chat_only: true,
     });
@@ -1851,7 +1877,7 @@ mod tests {
     async fn test_registry_has_all_commands() {
         let registry = create_registry();
         let names = registry.get_command_names();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
         assert!(names.contains(&"btw".to_string()));
         assert!(names.contains(&"exit".to_string()));
         assert!(names.contains(&"logs".to_string()));
@@ -1867,6 +1893,7 @@ mod tests {
         assert!(names.contains(&"refreshmodels".to_string()));
         assert!(names.contains(&"timeline".to_string()));
         assert!(names.contains(&"compact".to_string()));
+        assert!(names.contains(&"unii".to_string()));
         assert!(names.contains(&"fork".to_string()));
         assert!(names.contains(&"move".to_string()));
         assert!(names.contains(&"skills".to_string()));
@@ -1876,6 +1903,7 @@ mod tests {
         assert!(names.contains(&"status".to_string()));
         assert!(names.contains(&"auto-continue".to_string()));
         assert!(registry.is_chat_only("compact"));
+        assert!(registry.is_chat_only("unii"));
         assert!(registry.is_chat_only("fork"));
         assert!(!registry.is_chat_only("btw"));
         assert!(registry.is_chat_only("move"));

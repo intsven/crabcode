@@ -1816,7 +1816,7 @@ async fn maybe_apply_xai_oauth_overrides(
     crate::emit_log!("Configured xAI Grok Build OAuth transport");
 }
 
-fn send_warning(sender: &crate::llm::ChunkSender, warning: impl Into<String>) {
+pub(crate) fn send_warning(sender: &crate::llm::ChunkSender, warning: impl Into<String>) {
     let _ = sender.send(crate::llm::ChunkMessage::Warning(warning.into()));
 }
 

@@ -1563,6 +1563,13 @@ impl App {
         self.custom_instructions = runtime.custom_instructions;
         self.tool_permissions = runtime.tool_permissions;
         self.discovery = runtime.discovery;
+        // The memory's own settings: the tree is the service's, so it reads
+        // them from the config and keeps them for every memory it loads.
+        let service = crate::session::unii::service();
+        service.set_enabled(merged.unii.enabled);
+        service.set_search(merged.unii.search);
+        service.set_compactor(merged.unii.compactor_model());
+        service.set_limits(merged.unii.view, merged.unii.jobs);
     }
 
     fn open_variants_dialog(&mut self, args: &[String]) {
@@ -8072,7 +8079,11 @@ impl App {
         }
         if parsed.name == "auto-continue" && self.base_focus == BaseFocus::Chat {
             self.chat_state.auto_continue = !self.chat_state.auto_continue;
-            let state = if self.chat_state.auto_continue { "on" } else { "off" };
+            let state = if self.chat_state.auto_continue {
+                "on"
+            } else {
+                "off"
+            };
             push_toast(Toast::new(
                 format!("Auto-continue {state}"),
                 ToastLevel::Info,

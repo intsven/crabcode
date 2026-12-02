@@ -132,6 +132,34 @@ The log is the memory: back it up.
 
 ---
 
+## Catch-up: when the memory is behind
+
+The view is made of summaries, and a summary is a model call: a long chat can
+hold more messages than the tree has written yet. The tree is always catching
+up, in the background, `jobs` summaries at a time. **Catch-up** is that work:
+summarizing the messages the view still names but does not hold.
+
+It matters because a turn can only send the lines the view has. When they are
+missing, the turn does not send the whole chat (that is what makes a session
+expensive after a long break): it waits up to 30 s for the lines the view needs,
+and otherwise sends the newest messages that fit in `TAIL` (32 KB), cut on a user
+message. The status line of the turn says `[unii] no view yet: sending the last
+N of M messages`.
+
+What to do about it:
+
+- Nothing, usually: the next turn has the view, and the compactor keeps writing.
+- `/unii` shows where it stands: how many messages are logged, how many the tree
+  has summarized, and how many lines of the view are built.
+- Turning it off (`"unii": { "enabled": false }`) makes `/compact` own the
+  context again.
+
+An interrupted run is no longer permanent: a compaction starts by asking again
+for every node that is not built, so a session that fell behind catches up on
+its next turn instead of waiting for a restart.
+
+---
+
 ## What Crabcode does, and what the memory does
 
 | | Crabcode | The memory |

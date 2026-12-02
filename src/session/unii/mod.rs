@@ -40,6 +40,8 @@ pub struct Service {
     search: AtomicBool,
     /// The model that writes the summaries, and the provider it calls.
     compactor: Mutex<Option<(String, String)>>,
+    /// The most bytes a view may hold, and how many summaries may run at once.
+    limits: Mutex<(usize, usize)>,
 }
 
 /// One chat's memory, and the work behind it.
@@ -70,6 +72,7 @@ impl Service {
             enabled: AtomicBool::new(true),
             search: AtomicBool::new(false),
             compactor: Mutex::new(None),
+            limits: Mutex::new((memory::HIGH, memory::JOBS)),
         }
     }
 
@@ -103,6 +106,37 @@ impl Service {
         self.compactor.lock().unwrap().clone()
     }
 
+    /// The view's byte budget, and how many summaries may run at once.
+    ///
+    /// The tree is pure and keeps its own copies; a memory that is already
+    /// loaded is re-measured, so a config reload takes effect without a
+    /// restart.
+    pub fn set_limits(&self, high: usize, jobs: usize) {
+        let high = high.max(1);
+        let jobs = jobs.max(1);
+        *self.limits.lock().unwrap() = (high, jobs);
+        // The memories are taken before their locks: never hold `limits` while
+        // taking `sessions`, or a session being loaded deadlocks against this.
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for session in sessions {
+            let mut memory = session.memory.lock().unwrap();
+            memory.high = high;
+            memory.view.high = high;
+            memory.jobs = jobs;
+            memory.refit();
+        }
+    }
+
+    /// The view's byte budget, and how many summaries may run at once.
+    pub fn limits(&self) -> (usize, usize) {
+        *self.limits.lock().unwrap()
+    }
+
+    /// Where the memories are kept.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     /// The memory of a session, made on first use.
     pub fn session(&self, session_id: &str) -> Arc<Session> {
         let mut sessions = self.sessions.lock().unwrap();
@@ -114,6 +148,13 @@ impl Service {
         let (log, nodes, view) = store.load();
         let mut memory = Memory::new();
         memory.load(log, nodes, view.as_ref());
+        {
+            let (high, jobs) = *self.limits.lock().unwrap();
+            memory.high = high;
+            memory.view.high = high;
+            memory.jobs = jobs;
+            memory.refit();
+        }
         let logged = memory
             .log
             .iter()
@@ -370,6 +411,67 @@ pub fn tree_len(session: &Arc<Session>) -> usize {
 pub fn first_unbuilt(session: &Arc<Session>) -> usize {
     let memory = session.memory.lock().unwrap();
     memory.first_unbuilt()
+}
+
+/// What the memory holds, for `/unii status`.
+pub fn stats(session: &Arc<Session>) -> memory::Stats {
+    with_memory(session, |memory| memory.stats())
+}
+
+/// The memory's status of a session, as `/unii status` prints it.
+pub fn status_report(session_id: &str) -> String {
+    status_report_for(&service(), session_id)
+}
+
+/// The memory's status in a service, as `/unii status` prints it.
+pub fn status_report_for(service: &Service, session_id: &str) -> String {
+    let compactor = service
+        .compactor()
+        .map(|(provider, model)| format!("{provider}/{model}"))
+        .unwrap_or_else(|| "the chat's own model".to_string());
+    let mut out = String::new();
+    if !service.enabled() {
+        out.push_str(
+            "Unii memory: off\n  \
+             the turn sends the normal compacted context; the tree is not written",
+        );
+        return out;
+    }
+    let dir = service.dir().join(session_id);
+    out.push_str("Unii memory: on\n");
+    out.push_str(&format!("  session: {session_id}\n"));
+    out.push_str(&format!("  compactor: {compactor}\n"));
+    if !dir.is_dir() {
+        out.push_str("  tree: empty\n  status: nothing logged yet; the first turn writes it");
+        return out;
+    }
+    let session = service.session(session_id);
+    let stats = stats(&session);
+    out.push_str(&format!(
+        "  tree: {} entries, {} nodes, {} summarized\n",
+        stats.entries, stats.nodes, stats.summarized
+    ));
+    out.push_str(&format!(
+        "  view: {}/{} lines built, {} bytes (~{} tokens), budget {} bytes\n",
+        stats.view_built,
+        stats.view_lines,
+        stats.view_bytes,
+        stats.view_bytes / 4,
+        stats.high
+    ));
+    let behind = stats.view_lines.saturating_sub(stats.view_built);
+    if behind == 0 && stats.entries == stats.summarized {
+        out.push_str("  status: up to date — the whole chat is in the view");
+    } else {
+        out.push_str(&format!(
+            "  status: catching up — {behind} view line(s) and {} message(s) \
+             not summarized yet\n  \
+             a turn waits up to 30 s for the view, then answers from the newest \
+             part of the chat; the summaries are written in the background",
+            stats.entries.saturating_sub(stats.summarized)
+        ));
+    }
+    out
 }
 
 /// The node the tree is building, and the text to build it from.
@@ -849,7 +951,8 @@ mod tests {
         assert!(kept.len() < history.len(), "the whole chat must not go out");
         assert!(kept.len() <= 3, "kept {}", kept.len());
         assert_eq!(
-            kept.first().map(|message| message.role == MessageRole::User),
+            kept.first()
+                .map(|message| message.role == MessageRole::User),
             Some(true)
         );
     }
@@ -880,6 +983,63 @@ mod tests {
             .nodes()
             .iter()
             .any(|node| node.part == Part::new(0, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_report_counts_what_the_tree_holds() {
+        let (service, dir) = temp_service("status");
+        let session = service.session("s-status");
+        sync(&session, &[user("one"), user("two")]);
+        let stats = stats(&session);
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.summarized, 2);
+        assert_eq!(stats.view_lines, 2);
+        assert_eq!(stats.view_built, 2);
+        assert!(stats.view_bytes > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_report_says_a_short_chat_is_up_to_date() {
+        let (service, dir) = temp_service("status-up");
+        let session = service.session("s-up");
+        sync(&session, &[user("one"), user("two")]);
+        let report = status_report_for(&service, "s-up");
+        assert!(report.contains("Unii memory: on"), "{report}");
+        assert!(report.contains("tree: 2 entries"), "{report}");
+        assert!(report.contains("up to date"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_report_says_a_session_with_no_memory_has_none_yet() {
+        let (service, dir) = temp_service("status-empty");
+        let report = status_report_for(&service, "s-none");
+        assert!(report.contains("nothing logged yet"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reloaded_memory_can_serve_the_whole_view() {
+        let (service, dir) = temp_service("reload-ready");
+        {
+            let session = service.session("s-ready");
+            let history: Vec<Message> = (0..6).map(|i| user(&format!("message {i}"))).collect();
+            sync(&session, &history);
+            let end = tree_len(&session);
+            assert!(view_ready(&session, end), "the view is built before reload");
+        }
+        // A new process: the messages and the nodes come back from disk alone.
+        let service = Service::new(dir.clone());
+        let session = service.session("s-ready");
+        let end = tree_len(&session);
+        assert_eq!(end, 6);
+        assert!(
+            view_ready(&session, end),
+            "a node built without the compactor must survive a restart, \
+             or the view can never be served again"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
