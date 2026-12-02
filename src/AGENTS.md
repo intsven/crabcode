@@ -300,6 +300,18 @@ proves nothing about the shipped exe.
   second global `AGENTS.md` would not stack. Current value:
   `AGENTS.crabcode.md` in that same directory.
 
+## TASK_DONE_AND_VERIFIED marker
+
+- When the model completes a task, it must output the literal string
+  `TASK_DONE_AND_VERIFIED` in its final assistant message **only** when the
+  task is actually done and verified — every tool result reviewed, every
+  error handled, and the user's request fully satisfied.
+- Do not output `TASK_DONE_AND_VERIFIED` if any work remains, if tool calls
+  are still pending, or if you have not verified the outcome.
+- crabcode's auto-continue mode relies on this marker: when it is absent from
+  the last model output, a new turn is auto-submitted after a random 1–5s
+  delay (opt-in via `auto_continue` in crabcode config).
+
 ## Testing on Windows
 
 `cargo test --release` has 14 pre-existing failures in this environment (PTY
