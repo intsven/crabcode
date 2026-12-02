@@ -2440,12 +2440,22 @@ impl App {
             }
         }
 
-        let Some(messages) = self
-            .chat_for_session(session_id)
-            .map(|chat| chat.messages.clone())
-        else {
-            return false;
+        // Borrow the transcript instead of cloning it. This runs every 250ms
+        // while a turn streams, and a long session holds tens of megabytes of
+        // messages (tool output dominates): cloning that on the UI thread four
+        // times a second was a visible stall while typing. The session manager
+        // is a different field, so the borrows do not conflict -- only the rare
+        // full-replace fallback below needs an owned copy.
+        let is_active = self.is_active_session(session_id);
+        let chat = if is_active {
+            &self.chat_state.chat
+        } else {
+            match self.session_view_states.get(session_id) {
+                Some(state) => &state.chat,
+                None => return false,
+            }
         };
+        let messages = &chat.messages;
 
         // During a turn, every message from the assistant boundary on can still
         // change -- the reply grows, tool results attach to it -- while
@@ -2458,7 +2468,7 @@ impl App {
         if let Some((start, _, _)) = self.streaming_boundary_for_session(session_id) {
             if self
                 .session_manager
-                .sync_session_messages_from(session_id, &messages, start)
+                .sync_session_messages_from(session_id, messages, start)
                 .unwrap_or(false)
             {
                 return true;
@@ -2466,7 +2476,7 @@ impl App {
         }
 
         self.session_manager
-            .replace_session_messages(session_id, messages)
+            .replace_session_messages(session_id, messages.clone())
             .is_ok()
     }
 
