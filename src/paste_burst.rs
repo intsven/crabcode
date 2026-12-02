@@ -37,6 +37,24 @@ use std::time::{Duration, Instant};
 /// trickles in over a slow link is still reassembled correctly.
 pub(crate) const QUIET_WINDOW: Duration = Duration::from_millis(200);
 
+/// How long a *single* Enter or Tab waits for the rest of a paste.
+///
+/// A character gains no wait at all: replayed alone it types exactly the same
+/// text a one-character paste would insert, so waiting could only slow typing
+/// down. An Enter is different -- a burst that starts with a newline and keeps
+/// going is pasted text, while a lone Enter submits -- so the first key of that
+/// shape gets one short look ahead.
+///
+/// The old collector waited 50ms for *every* first key, which put a tick of
+/// dead time in front of each character.
+const FIRST_KEY_GRACE: Duration = Duration::from_millis(8);
+
+/// How long each subsequent key of an already-started burst waits for the next.
+/// Once two keys have arrived back to back the burst is a paste candidate and
+/// the latency no longer matters; waiting this long is what reassembles a big
+/// paste that arrives in pieces.
+const CONTINUATION_WINDOW: Duration = Duration::from_millis(50);
+
 /// Hard cap on how long a single burst may keep absorbing keys, so a held-down
 /// key or a spamming console cannot extend the burst indefinitely.
 pub(crate) const MAX_BURST_SPAN: Duration = Duration::from_millis(3000);
@@ -135,9 +153,23 @@ pub(crate) fn collect(first: KeyEvent, deferred: &mut VecDeque<Event>) -> Collec
     let mut max_gap = Duration::ZERO;
     let mut last_arrival = Instant::now();
 
-    // Drain all pending key events, waiting up to 50ms for chunked paste delivery.
+    // Drain everything already buffered. A character never waits -- that is the
+    // path every ordinary keystroke takes and it must cost nothing. Only an
+    // Enter/Tab looks ahead, because whether a newline is pasted text or a
+    // submit depends on what follows it. Once a second key has arrived the burst
+    // is a paste candidate and the full window is worth waiting for.
+    let first_grace = if matches!(first.code, KeyCode::Enter | KeyCode::Tab) {
+        FIRST_KEY_GRACE
+    } else {
+        Duration::ZERO
+    };
     while keys.len() < MAX_BURST_KEYS {
-        match event::poll(Duration::from_millis(50)) {
+        let wait = if keys.len() == 1 {
+            first_grace
+        } else {
+            CONTINUATION_WINDOW
+        };
+        match event::poll(wait) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) if is_paste_text_key(&key) => {
                     let now = Instant::now();
@@ -300,6 +332,25 @@ mod tests {
             Burst::Replay(keys) => assert_eq!(keys.len(), 1),
             other => panic!("expected replay, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_lone_keystroke_waits_for_nothing() {
+        // Typing is the common case, so a character must not sit out any window
+        // waiting for a second key that a human will send 100ms later. Nothing
+        // is typed while this runs, so the look-ahead has to come back empty --
+        // and it must not wait even the Windows timer tick (~16ms) to find out.
+        let mut deferred = VecDeque::new();
+        let started = Instant::now();
+        let collected = collect(key(KeyCode::Char('a')), &mut deferred);
+        let elapsed = started.elapsed();
+
+        assert_eq!(collected.keys.len(), 1);
+        assert!(deferred.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(8),
+            "a lone keystroke was held for {elapsed:?} waiting for a paste"
+        );
     }
 
     #[test]

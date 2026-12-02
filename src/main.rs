@@ -1941,6 +1941,17 @@ mod tests {
     }
 }
 
+/// Per-keystroke paste tracing, off unless `CRABCODE_PASTE_TRACE` is set.
+///
+/// The collector runs for every character typed, and the trace wrote three log
+/// lines per key: a cost paid on the UI thread for each keystroke, and enough
+/// volume to grow the app log by hundreds of megabytes in a session. Diagnosis
+/// is still one environment variable away.
+fn paste_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CRABCODE_PASTE_TRACE").is_some())
+}
+
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -2151,28 +2162,34 @@ async fn run_event_loop(
                     if paste_burst::is_paste_text_key(&key) {
                         let mut deferred = std::collections::VecDeque::new();
                         let collected = paste_burst::collect(key, &mut deferred);
-                        crate::emit_log!(
-                            "[PASTE] burst collected keys={} max_gap_ms={} deferred={}",
-                            collected.keys.len(),
-                            collected.max_gap.as_millis(),
-                            deferred.len()
-                        );
+                        if paste_trace_enabled() {
+                            crate::emit_log!(
+                                "[PASTE] burst collected keys={} max_gap_ms={} deferred={}",
+                                collected.keys.len(),
+                                collected.max_gap.as_millis(),
+                                deferred.len()
+                            );
+                        }
                         match paste_burst::resolve(collected) {
                             paste_burst::Burst::Paste(text) => {
-                                crate::emit_log!(
-                                    "[PASTE] resolved PASTE chars={} newlines={} preview={:?}",
-                                    text.chars().count(),
-                                    text.matches('\n').count(),
-                                    text.chars().take(40).collect::<String>()
-                                );
+                                if paste_trace_enabled() {
+                                    crate::emit_log!(
+                                        "[PASTE] resolved PASTE chars={} newlines={} preview={:?}",
+                                        text.chars().count(),
+                                        text.matches('\n').count(),
+                                        text.chars().take(40).collect::<String>()
+                                    );
+                                }
                                 app.handle_paste(text);
                             }
                             paste_burst::Burst::Replay(keys) => {
-                                crate::emit_log!(
-                                    "[PASTE] resolved REPLAY keys={} first={:?}",
-                                    keys.len(),
-                                    keys.first().map(|k| k.code)
-                                );
+                                if paste_trace_enabled() {
+                                    crate::emit_log!(
+                                        "[PASTE] resolved REPLAY keys={} first={:?}",
+                                        keys.len(),
+                                        keys.first().map(|k| k.code)
+                                    );
+                                }
                                 for k in keys {
                                     app.handle_keys(k);
                                 }
@@ -2182,7 +2199,12 @@ async fn run_event_loop(
                             handle_terminal_event(app, ev);
                         }
                     } else {
-                        crate::emit_log!("[PASTE] non-text key passthrough code={:?}", key.code);
+                        if paste_trace_enabled() {
+                            crate::emit_log!(
+                                "[PASTE] non-text key passthrough code={:?}",
+                                key.code
+                            );
+                        }
                         app.handle_keys(key);
                     }
                     if app.take_just_closed_overlay() {

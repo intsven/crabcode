@@ -18,6 +18,12 @@
 //!                grows with new prose *and* with tool call/result rows, the
 //!                way a real agent turn does.
 //!
+//! A third phase measures the real key path rather than `handle_keys` directly:
+//! `keystroke` runs the paste collector first, the way `run_event_loop` does for
+//! every character typed. The collector is the only place that may *wait* on
+//! input, so this is where a keystroke gains latency that no render profiling
+//! would show.
+//!
 //! Tunables (environment):
 //!   CRABCODE_LAG_TRANSCRIPT    number of transcript messages (default 60)
 //!   CRABCODE_LAG_ITERATIONS    measured iterations per phase (default 60)
@@ -150,6 +156,38 @@ fn type_char(app: &mut App, terminal: &mut Terminal<TestBackend>, stats: &mut St
     stats.samples_us.push(total.as_micros());
 }
 
+/// Type one character the way the real event loop does: through the paste
+/// collector, which decides whether the key starts a paste and may wait for
+/// more keys.
+fn type_char_through_collector(
+    app: &mut App,
+    terminal: &mut Terminal<TestBackend>,
+    stats: &mut Stats,
+) {
+    let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    let started = Instant::now();
+
+    let mut deferred = std::collections::VecDeque::new();
+    let collected = crate::paste_burst::collect(key, &mut deferred);
+    match crate::paste_burst::resolve(collected) {
+        crate::paste_burst::Burst::Paste(text) => app.handle_paste(text),
+        crate::paste_burst::Burst::Replay(keys) => {
+            for key in keys {
+                app.handle_keys(key);
+            }
+        }
+    }
+    let after_key = started.elapsed();
+
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let total = started.elapsed();
+    stats.key_us.push(after_key.as_micros());
+    stats
+        .frame_us
+        .push(total.saturating_sub(after_key).as_micros());
+    stats.samples_us.push(total.as_micros());
+}
+
 /// Run the benchmark. Returns a non-zero exit code when a phase regressed
 /// past its budget, so the harness can be used as a regression gate.
 pub fn run(app: &mut App) -> i32 {
@@ -186,6 +224,15 @@ pub fn run(app: &mut App) -> i32 {
         std::thread::sleep(pace);
     }
     idle.report();
+
+    // The collector runs for every character typed. It must never sit out the
+    // paste window on a lone key.
+    let mut keystroke = Stats::new("keystroke");
+    for _ in 0..iterations {
+        type_char_through_collector(app, &mut terminal, &mut keystroke);
+        std::thread::sleep(pace);
+    }
+    keystroke.report();
 
     // Now the agent loop runs: an incomplete assistant message streams in,
     // carrying the tool rows the loop produced so far.
@@ -276,6 +323,10 @@ pub fn run(app: &mut App) -> i32 {
     // streaming phase must not cost much more than the idle phase.
     const IDLE_BUDGET_US: u128 = 16_000;
     const STREAMING_BUDGET_US: u128 = 60_000;
+    // A lone keystroke must not wait for a possible paste at all. A Windows
+    // `poll` of "a few ms" still costs a whole timer tick (~16ms), so anything
+    // above this budget means the collector is back on the typing path.
+    const KEYSTROKE_BUDGET_US: u128 = 8_000;
 
     let idle_median = {
         let mut values = idle.samples_us.clone();
@@ -302,6 +353,19 @@ pub fn run(app: &mut App) -> i32 {
             "FAIL: streaming keystroke median {:.2}ms exceeds {:.2}ms budget",
             streaming_median as f64 / 1000.0,
             STREAMING_BUDGET_US as f64 / 1000.0
+        );
+        failed = true;
+    }
+    let keystroke_median = {
+        let mut values = keystroke.samples_us.clone();
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    if keystroke_median > KEYSTROKE_BUDGET_US {
+        println!(
+            "FAIL: keystroke median {:.2}ms exceeds {:.2}ms budget",
+            keystroke_median as f64 / 1000.0,
+            KEYSTROKE_BUDGET_US as f64 / 1000.0
         );
         failed = true;
     }
