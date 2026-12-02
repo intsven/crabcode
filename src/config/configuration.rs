@@ -1330,6 +1330,9 @@ fn crabcode_allowed_keys() -> BTreeSet<&'static str> {
     out.insert("websearch");
     out.insert("tui");
     out.insert("unii");
+    // Without this the top-level filter drops `warming` before the merge, so
+    // the feature can never be turned on however the file is written.
+    out.insert("warming");
     out
 }
 
@@ -3329,6 +3332,7 @@ fn collect_unimplemented_keys(merged: &Value) -> Vec<String> {
         "tools",
         "compaction",
         "unii",
+        "warming",
         "watcher",
         "disabled_providers",
         "enabled_providers",
@@ -3408,6 +3412,24 @@ mod tests {
         assert_eq!(
             config.small_model.as_deref(),
             Some("anthropic/claude-haiku")
+        );
+    }
+
+    #[test]
+    fn warming_survives_the_crabcode_source_filter() {
+        // The top-level filter drops every key it does not know, before the
+        // merge, so a key missing from the allow-list can never be turned on
+        // from a config file however that file is written.
+        let value = json!({ "warming": { "interval": "auto", "duration": "30m" } });
+        let kept = filter_top_level(value, SourceKind::Crabcode);
+        assert!(kept.get("warming").is_some(), "the filter dropped warming");
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(&kept, &mut diagnostics);
+        assert!(config.warming.enabled, "warming must stay enabled");
+        assert_eq!(config.warming.duration_secs, 1800);
+        assert!(
+            collect_unimplemented_keys(&kept).is_empty(),
+            "warming is implemented, so it must not warn"
         );
     }
 

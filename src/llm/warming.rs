@@ -111,6 +111,14 @@ pub fn configure(config: &WarmingConfig) {
             .map_or(AUTO_INTERVAL, |secs| Duration::from_secs(secs.max(1))),
         duration: config.duration(),
     });
+    // One line per config apply: the difference between "off" and "on but
+    // never armed" is otherwise invisible from outside the process.
+    crate::emit_log!(
+        "[warming] {} interval={}s duration={}s",
+        if config.enabled { "on" } else { "off" },
+        config.interval().as_secs(),
+        config.duration().as_secs()
+    );
     {
         let mut state = state().lock().unwrap();
         state.settings = settings;
@@ -153,6 +161,11 @@ pub fn note(session_id: &str, payload: WarmPayload) {
     if state.active_session.as_deref() != Some(session_id) {
         return;
     }
+    crate::emit_debug!(
+        "[warming] armed messages={} tools={}",
+        payload.messages.len(),
+        payload.tools.len()
+    );
     let now = Instant::now();
     state.pending = Some(Pending {
         payload,
