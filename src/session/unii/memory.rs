@@ -182,6 +182,8 @@ pub struct Memory {
     deferred: Vec<Part>,
     /// The nodes being built now.
     busy: std::collections::HashSet<Part>,
+    /// The nodes built since they were last taken, for the store to keep.
+    fresh: Vec<Node>,
     /// How many times a node was asked for.
     tries: HashMap<Part, u32>,
     /// Set while the log is being loaded, so nothing builds before it is whole.
@@ -220,6 +222,7 @@ impl Memory {
             ready: Vec::new(),
             deferred: Vec::new(),
             busy: std::collections::HashSet::new(),
+            fresh: Vec::new(),
             tries: HashMap::new(),
             loading: false,
             closed: false,
@@ -232,6 +235,7 @@ impl Memory {
 
     /// The log, and the tree, as they were kept.
     pub fn load(&mut self, log: Vec<Msg>, nodes: Vec<Node>, view: Option<&View>) {
+        self.fresh.clear();
         self.log = log
             .into_iter()
             .enumerate()
@@ -404,19 +408,56 @@ impl Memory {
     /// A node, built.
     pub fn complete(&mut self, part: Part, text: String) {
         self.busy.remove(&part);
-        self.nodes.insert(
+        let node = Node {
             part,
-            Node {
-                part,
-                size: bytes(&text),
-                text,
-            },
-        );
+            size: bytes(&text),
+            text,
+        };
+        self.fresh.push(node.clone());
+        self.nodes.insert(part, node);
         // Its sibling built, the parent is ready.
         let sibling = Part::new(part.l, part.i ^ 1);
         if self.built(sibling) {
             self.ready.push(Part::new(part.l + 1, part.i >> 1));
         }
+        self.fit();
+    }
+
+    /// The nodes built since the last call, so they can be kept on disk.
+    ///
+    /// A node built without the compactor (a source that fits in [`NODE`]) is
+    /// built inside the tree itself; unless the caller takes it, it lives only
+    /// in memory and a restart comes back with a tree it cannot render.
+    pub fn take_fresh(&mut self) -> Vec<Node> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// Whether the view to `end` is whole: every line the model would read is
+    /// built.
+    ///
+    /// [`Self::render`] skips a line that is not built, so a view that is not
+    /// ready would silently lose the messages under that line.
+    pub fn view_ready(&self, end: usize) -> bool {
+        self.view
+            .parts
+            .iter()
+            .take_while(|part| part.from() < end as u64)
+            .all(|part| self.built(*part))
+    }
+
+    /// Ask again for everything not built, so a tree whose compactor stopped
+    /// catches up without a restart.
+    pub fn requeue_all(&mut self) {
+        self.busy.clear();
+        self.deferred.clear();
+        self.ready.clear();
+        for i in 0..self.log.len() {
+            let part = Part::new(0, i as u64);
+            if !self.built(part) {
+                self.ready.push(part);
+            }
+        }
+        self.rebuild_merges();
         self.fit();
     }
 
@@ -1107,6 +1148,41 @@ mod tests {
             memory.next_task().is_some(),
             "the node should be asked again"
         );
+    }
+
+    #[test]
+    fn a_node_built_without_the_compactor_is_kept_for_the_store() {
+        let mut memory = Memory::new();
+        memory.append(msg("hi"));
+        memory.build_fits();
+        let fresh = memory.take_fresh();
+        assert!(
+            fresh.iter().any(|node| node.part == Part::new(0, 0)),
+            "a node built in the tree alone must be offered to the store"
+        );
+        assert!(memory.take_fresh().is_empty(), "a node is kept once");
+    }
+
+    #[test]
+    fn a_view_is_ready_only_when_its_lines_are_built() {
+        let mut memory = Memory::new();
+        memory.append(msg(&"x".repeat(2000)));
+        assert!(!memory.view_ready(1), "the line needs the compactor");
+        let (part, _) = memory.next_task().expect("a node to build");
+        memory.complete(part, "short".to_string());
+        assert!(memory.view_ready(1));
+    }
+
+    #[test]
+    fn requeue_all_asks_again_for_a_node_left_busy() {
+        let mut memory = Memory::new();
+        memory.append(msg(&"x".repeat(2000)));
+        let (part, _) = memory.next_task().expect("a node to build");
+        // The run that took it died before answering: nothing will ever
+        // complete it, and without a restart the tree would stay unfinished.
+        assert!(memory.next_task().is_none());
+        memory.requeue_all();
+        assert_eq!(memory.next_task().map(|(part, _)| part), Some(part));
     }
 
     #[test]

@@ -285,6 +285,25 @@ pub fn sync(session: &Arc<Session>, messages: &[Message]) {
     memory.build_fits();
     drop(memory);
     drop(logged);
+    persist_built(session);
+    session
+        .store
+        .save_view(&session.memory.lock().unwrap().saved());
+}
+
+/// Keep the nodes the tree built since the last call.
+///
+/// A node built without the compactor is built inside the tree alone; if it is
+/// not written, a restart loads a view that names lines the tree does not hold,
+/// and the memory can never be "ready" again.
+fn persist_built(session: &Arc<Session>) {
+    let nodes = session.memory.lock().unwrap().take_fresh();
+    if nodes.is_empty() {
+        return;
+    }
+    for node in &nodes {
+        session.store.append_node(node);
+    }
     session
         .store
         .save_view(&session.memory.lock().unwrap().saved());
@@ -355,24 +374,18 @@ pub fn first_unbuilt(session: &Arc<Session>) -> usize {
 
 /// The node the tree is building, and the text to build it from.
 pub fn next_task(session: &Arc<Session>) -> Option<(Part, String)> {
-    let mut memory = session.memory.lock().unwrap();
-    memory.next_task()
+    let task = session.memory.lock().unwrap().next_task();
+    // The tree builds the nodes that need no compactor itself.
+    persist_built(session);
+    task
 }
 
 /// A node, built.
 pub fn complete(session: &Arc<Session>, part: Part, text: String) {
     let mut memory = session.memory.lock().unwrap();
-    memory.complete(part, text.clone());
+    memory.complete(part, text);
     drop(memory);
-    let node = memory::Node {
-        part,
-        size: memory::bytes(&text),
-        text,
-    };
-    session.store.append_node(&node);
-    session
-        .store
-        .save_view(&session.memory.lock().unwrap().saved());
+    persist_built(session);
     session.notify.notify_waiters();
 }
 
@@ -432,6 +445,14 @@ pub async fn compact(
     }
 
     let system = compaction_system();
+    // Everything the tree asked for before, again: a run that was cut short
+    // leaves nodes marked busy and never asked for a second time, and only a
+    // restart used to clear that.
+    {
+        let mut memory = session.memory.lock().unwrap();
+        memory.requeue_all();
+    }
+    persist_built(session);
     while !cancel_token.is_cancelled() {
         let Some((part, source)) = next_task(session) else {
             break;
@@ -459,6 +480,43 @@ pub async fn compact(
     session.compacting.store(false, Ordering::SeqCst);
 }
 
+/// The raw history, bounded, for a turn the memory cannot serve yet.
+///
+/// The whole chat must never go out: a session whose summaries are not written
+/// is exactly where a turn would otherwise carry hundreds of thousands of
+/// tokens. Keep the newest messages that fit, and cut on a user message, so no
+/// tool result arrives without the call that asked for it.
+pub fn bounded_fallback(history: &[Message], budget: usize) -> Vec<Message> {
+    let context = crate::session::compaction::filter_messages_for_context(history);
+    let sizes: Vec<usize> = context.iter().map(message_bytes).collect();
+    let mut from = context.len();
+    let mut size = 0usize;
+    while from > 0 {
+        if from < context.len() && size + sizes[from - 1] > budget {
+            break;
+        }
+        size += sizes[from - 1];
+        from -= 1;
+    }
+    if from > 0 {
+        if let Some(at) = context[from..]
+            .iter()
+            .position(|message| message.role == MessageRole::User)
+        {
+            from += at;
+        }
+    }
+    context[from..].to_vec()
+}
+
+/// The bytes a message takes: its words and its parts.
+fn message_bytes(message: &Message) -> usize {
+    message.content.len()
+        + serde_json::to_string(&message.parts)
+            .map(|parts| parts.len())
+            .unwrap_or(0)
+}
+
 /// The model-visible context of a session: the view of the whole chat, and
 /// the messages of the current turn, whole.
 pub struct Context {
@@ -472,16 +530,17 @@ pub struct Context {
 
 /// Wait for the summaries the view needs, up to a moment.
 ///
-/// `true` when the tree is summarized up to `end`, `false` when it is not and
-/// the caller should fall back to its own context.
+/// `true` when every line the view to `end` would show is built, `false` when
+/// it is not and the caller should fall back to its own context. Only the view
+/// matters here: the messages after `end` are in the turn, not in the view.
 pub async fn settle(session: &Arc<Session>, end: usize, timeout: std::time::Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if first_unbuilt(session) >= end {
+        if view_ready(session, end) {
             return true;
         }
         let notified = session.notify.notified();
-        if first_unbuilt(session) >= end {
+        if view_ready(session, end) {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -489,6 +548,11 @@ pub async fn settle(session: &Arc<Session>, end: usize, timeout: std::time::Dura
         }
         let _ = tokio::time::timeout_at(deadline, notified).await;
     }
+}
+
+/// Whether every line the view to `end` would show is built.
+pub fn view_ready(session: &Arc<Session>, end: usize) -> bool {
+    session.memory.lock().unwrap().view_ready(end)
 }
 
 /// The model-visible context of a session, built from its memory.
@@ -773,6 +837,49 @@ mod tests {
         let message = user("hello");
         sync(&session, std::slice::from_ref(&message));
         assert_eq!(tree_index_of_message(&session, &message.id), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_fallback_sends_only_the_newest_messages_that_fit() {
+        let history: Vec<Message> = (0..40)
+            .map(|i| user(&format!("{i}: {}", "x".repeat(4_000))))
+            .collect();
+        let kept = bounded_fallback(&history, 10_000);
+        assert!(kept.len() < history.len(), "the whole chat must not go out");
+        assert!(kept.len() <= 3, "kept {}", kept.len());
+        assert_eq!(
+            kept.first().map(|message| message.role == MessageRole::User),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_fallback_leaves_out_a_message_too_big_for_the_budget() {
+        let history = vec![
+            user("older question"),
+            Message::assistant(&"y".repeat(20_000)),
+            user("the new question"),
+            Message::assistant("the answer"),
+        ];
+        let kept = bounded_fallback(&history, 5_000);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].content, "the new question");
+        assert_eq!(kept[1].content, "the answer");
+    }
+
+    #[test]
+    fn a_node_built_without_the_compactor_reaches_the_store() {
+        let (service, dir) = temp_service("kept");
+        let session = service.session("s-kept");
+        sync(&session, &[user("hello")]);
+        // A node built in the tree alone must be on disk: a restart that finds
+        // the view naming it without it can never settle again.
+        assert!(session
+            .store
+            .nodes()
+            .iter()
+            .any(|node| node.part == Part::new(0, 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

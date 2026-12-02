@@ -250,8 +250,20 @@ impl TurnRequest {
             {
                 Some(context) => context.messages,
                 // The summaries are not written: the turn goes with what the
-                // session has. Nothing is lost; the next turn has the view.
-                None => filter_messages_for_context(&history),
+                // session has, bounded. The whole chat must not go out just
+                // because the memory is behind; the next turn has the view.
+                None => {
+                    let fallback = crate::session::unii::bounded_fallback(
+                        &history,
+                        crate::session::unii::TAIL,
+                    );
+                    crate::emit_log!(
+                        "[unii] no view yet: sending the last {} of {} messages",
+                        fallback.len(),
+                        history.len()
+                    );
+                    fallback
+                }
             };
 
         self.run(messages, sender, cancel_token).await;
