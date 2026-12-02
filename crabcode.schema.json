@@ -639,6 +639,49 @@
     "unii": {
       "$ref": "#/$defs/UniiConfigFile"
     },
+    "warming": {
+      "description": "Keep the session's prompt cache warm while it is idle, by re-sending its last request with a short keep-alive question. Off by default: each ping is a real model call. Modelled on opencode V2's warming plugin.",
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Lets one object carry settings while the block is switched off."
+            },
+            "prompt": {
+              "type": "string",
+              "description": "The keep-alive question. Defaults to the built-in sentence."
+            },
+            "interval": {
+              "anyOf": [
+                {
+                  "const": "auto"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "description": "Spacing between pings. auto is 4 minutes, under the five minutes most explicit caches last. Accepts 90s, 4m, 1h, or seconds."
+            },
+            "duration": {
+              "type": [
+                "string",
+                "number"
+              ],
+              "description": "How long pings keep going after the last real request. Default 30m."
+            }
+          }
+        }
+      ]
+    },
     "tui": {
       "description": "Crabcode terminal UI settings. compactMode takes precedence over the saved /compact-mode preference.",
       "type": "object",

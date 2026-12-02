@@ -37,7 +37,7 @@ const TOOL_HISTORY_ARGUMENTS_MAX_CHARS: usize = 4_000;
 type DynError = Box<dyn std::error::Error>;
 
 #[derive(Clone, Debug)]
-struct ProviderRequestConfig {
+pub(crate) struct ProviderRequestConfig {
     kind: ProviderKind,
     provider_name: String,
     base_url: String,
@@ -51,6 +51,58 @@ struct ProviderRequestConfig {
     /// Vercel AI Gateway: enable `providerOptions.gateway.caching = "auto"`.
     gateway_caching_auto: bool,
     prune_tool_outputs: bool,
+}
+
+/// The last request of a session, as it went on the wire, so it can be re-sent
+/// to keep the provider's prompt cache warm. See [`crate::llm::warming`].
+#[derive(Clone)]
+pub(crate) struct WarmPayload {
+    pub config: ProviderRequestConfig,
+    pub messages: Vec<AisdkMessage>,
+    pub tools: Vec<Tool>,
+}
+
+impl WarmPayload {
+    /// An empty payload, so tests need no provider.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            config: ProviderRequestConfig {
+                kind: ProviderKind::OpenAICompatible,
+                provider_name: "test".to_string(),
+                base_url: "http://127.0.0.1:1".to_string(),
+                model_name: "test".to_string(),
+                api_key: None,
+                reasoning_effort: None,
+                supports_image_input: false,
+                supports_audio_input: false,
+                pricing: None,
+                openai_options: OpenAIRequestOptions::default(),
+                gateway_caching_auto: false,
+                prune_tool_outputs: false,
+            },
+            messages: Vec::new(),
+            tools: Vec::new(),
+        }
+    }
+}
+
+/// Send a keep-alive: the exact bytes of the last request, plus a short
+/// question. The prefix is what the provider cached, so the ping is nearly
+/// free; only the question is new.
+pub(crate) async fn warm_request(payload: &WarmPayload, prompt: &str) -> Result<(), String> {
+    let mut messages = payload.messages.clone();
+    messages.push(AisdkMessage::user(prompt.to_string()));
+    let mut response =
+        stream_provider_request(&payload.config, messages, payload.tools.clone(), None, None)
+            .await
+            .map_err(|error| error.to_string())?;
+    while let Some(chunk) = response.stream.next().await {
+        if let ChunkType::Failed(error) = chunk {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// The Unii compactor: one summary of one message, or one merge of two
@@ -704,6 +756,8 @@ pub async fn stream_llm_with_cancellation(
             crate::agent::config::remove_llm_session_if_owned(&self.0);
         }
     }
+    // A keep-alive must never look like an idle moment to the warmer.
+    let _warming_active = crate::llm::warming::ActiveGuard::new();
     crate::emit_log!(
         "GOING TO STREAM session_id={} provider={} model={} agent_mode={} agent_max_steps={:?} input_messages={}",
         session_id,
@@ -846,6 +900,18 @@ pub async fn stream_llm_with_cancellation(
     }
     let message_count = aisdk_messages.len();
     let tool_count = aisdk_tools.len();
+    // Keep this request, so it can be re-sent to keep its prefix cached.
+    // Only when warming is on: the copy is a megabyte of tool output.
+    if crate::llm::warming::enabled() {
+        crate::llm::warming::note(
+            &session_id,
+            WarmPayload {
+                config: request_config.clone(),
+                messages: aisdk_messages.clone(),
+                tools: aisdk_tools.clone(),
+            },
+        );
+    }
     let primary_log_context = StreamLogContext::new(
         "primary",
         &request_config,
@@ -1906,7 +1972,7 @@ fn stamp_build_parent_cached_aux(
     );
 }
 
-async fn stream_provider_request(
+pub(crate) async fn stream_provider_request(
     config: &ProviderRequestConfig,
     messages: Vec<AisdkMessage>,
     tools: Vec<Tool>,

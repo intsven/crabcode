@@ -1570,6 +1570,8 @@ impl App {
         service.set_search(merged.unii.search);
         service.set_compactor(merged.unii.compactor_model());
         service.set_limits(merged.unii.view, merged.unii.jobs);
+        // Warm the prompt cache of the session being worked in while it idles.
+        crate::llm::warming::configure(&merged.warming);
     }
 
     fn open_variants_dialog(&mut self, args: &[String]) {
@@ -12387,6 +12389,9 @@ impl App {
         let cwd = self.cwd.clone();
 
         self.start_session_title_generation(&session_id, _user_message);
+        // Only the session a turn is started in is kept warm; a subagent's
+        // request must not take over the warm slot.
+        crate::llm::warming::set_active_session(&session_id);
 
         crate::llm::turn::TurnRequest {
             session_id,

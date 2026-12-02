@@ -58,6 +58,7 @@
   // "command": { ... },
   // "permission": { ... },
   // "mcp_permissions": "opencode", // or "strict" (default: opencode)
+  // "warming": { "interval": "auto", "duration": "30m" }, // off by default
   // "compaction": { ... },
   // "watcher": { ... },
   // "default_agent": "...",

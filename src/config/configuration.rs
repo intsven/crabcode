@@ -572,6 +572,50 @@ impl UniiConfig {
     }
 }
 
+/// Keeping a session's prompt cache warm while it is idle.
+///
+/// A provider drops a cache entry after a minute or two without a request, so
+/// the first turn after a pause pays full price for the whole prefix. Warming
+/// re-sends the last request with a short keep-alive question, so the prefix is
+/// still in the cache when the next turn arrives and only the new bytes cost
+/// full price.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmingConfig {
+    /// Whether idle sessions are kept warm at all.
+    pub enabled: bool,
+    /// The keep-alive question. `None` uses the built-in one.
+    pub prompt: Option<String>,
+    /// Seconds between pings. `None` means "auto": a little under the five
+    /// minutes most explicit caches last.
+    pub interval_secs: Option<u64>,
+    /// How long after the last real request pings keep going, in seconds.
+    pub duration_secs: u64,
+}
+
+impl Default for WarmingConfig {
+    fn default() -> Self {
+        Self {
+            // Off: it spends money on a model call the user did not ask for.
+            enabled: false,
+            prompt: None,
+            interval_secs: None,
+            duration_secs: 30 * 60,
+        }
+    }
+}
+
+impl WarmingConfig {
+    /// The pings' spacing.
+    pub fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.interval_secs.unwrap_or(4 * 60).max(1))
+    }
+
+    /// How long the pings go on.
+    pub fn duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.duration_secs)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CompactionConfig {
     #[default]
@@ -694,6 +738,8 @@ pub struct MergedConfig {
     pub tools: HashMap<String, bool>,
     pub compaction: CompactionConfig,
     pub unii: UniiConfig,
+    /// Keeping a session's prompt cache warm while it is idle.
+    pub warming: WarmingConfig,
     pub watcher: WatcherConfig,
     pub formatter: HashMap<String, FormatterConfig>,
     /// When enabled, the model turn is re-submitted automatically after a
@@ -1649,6 +1695,7 @@ fn parse_merged_config(merged: &Value, diagnostics: &mut ConfigDiagnostics) -> M
         _ => CompactionConfig::Enabled,
     };
     out.unii = parse_unii(obj.get("unii"), diagnostics);
+    out.warming = parse_warming(obj.get("warming"), diagnostics);
     out.watcher = match obj.get("watcher") {
         Some(Value::Bool(false)) => WatcherConfig::Disabled,
         Some(Value::Object(settings)) => WatcherConfig::Settings {
@@ -2449,6 +2496,83 @@ fn parse_unii(value: Option<&Value>, diagnostics: &mut ConfigDiagnostics) -> Uni
                 "unii.compactor must be \"provider/model\", got \"{compactor}\""
             ));
         }
+    }
+    config
+}
+
+/// A `duration`/`interval` value: seconds, or a span like `"90s"`, `"4m"`,
+/// `"30m"`, `"1h"`.
+fn parse_span_secs(value: &Value) -> Option<u64> {
+    if let Some(secs) = value.as_u64() {
+        return Some(secs);
+    }
+    let text = value.as_str()?.trim().to_ascii_lowercase();
+    if text.is_empty() || text == "auto" {
+        return None;
+    }
+    let (digits, unit) = match text
+        .char_indices()
+        .find(|(_, ch)| !ch.is_ascii_digit() && *ch != '.')
+    {
+        Some((at, _)) => text.split_at(at),
+        None => (text.as_str(), "s"),
+    };
+    let amount: f64 = digits.trim().parse().ok()?;
+    let scale = match unit.trim() {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "ms" => 0.001,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        _ => return None,
+    };
+    Some((amount * scale).round().max(1.0) as u64)
+}
+
+/// `warming` is `true`/`false`, or an object that turns it on:
+///
+/// ```jsonc
+/// { "warming": { "prompt": "...", "interval": "auto", "duration": "30m" } }
+/// ```
+fn parse_warming(value: Option<&Value>, diagnostics: &mut ConfigDiagnostics) -> WarmingConfig {
+    let mut config = WarmingConfig::default();
+    match value {
+        Some(Value::Bool(enabled)) => config.enabled = *enabled,
+        Some(Value::Object(settings)) => {
+            config.enabled = true;
+            if let Some(enabled) = settings.get("enabled").and_then(Value::as_bool) {
+                config.enabled = enabled;
+            }
+            if let Some(Value::String(prompt)) = settings.get("prompt") {
+                let prompt = prompt.trim();
+                if !prompt.is_empty() {
+                    config.prompt = Some(prompt.to_string());
+                }
+            }
+            if let Some(interval) = settings.get("interval") {
+                match parse_span_secs(interval) {
+                    Some(secs) => config.interval_secs = Some(secs),
+                    // "auto" is the default; anything else is a typo worth a word.
+                    None if interval.as_str() != Some("auto") => {
+                        diagnostics
+                            .warnings
+                            .push("warming.interval must be \"auto\" or a duration".to_string());
+                    }
+                    None => {}
+                }
+            }
+            if let Some(duration) = settings.get("duration") {
+                match parse_span_secs(duration) {
+                    Some(secs) => config.duration_secs = secs,
+                    None => diagnostics
+                        .warnings
+                        .push("warming.duration must be a duration".to_string()),
+                }
+            }
+        }
+        Some(_) => diagnostics
+            .warnings
+            .push("warming must be true, false, or an object".to_string()),
+        None => {}
     }
     config
 }
@@ -3285,6 +3409,72 @@ mod tests {
             config.small_model.as_deref(),
             Some("anthropic/claude-haiku")
         );
+    }
+
+    #[test]
+    fn warming_is_off_by_default_and_an_object_turns_it_on() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(&json!({}), &mut diagnostics);
+        assert!(!config.warming.enabled);
+        assert_eq!(
+            config.warming.interval(),
+            std::time::Duration::from_secs(240)
+        );
+        assert_eq!(
+            config.warming.duration(),
+            std::time::Duration::from_secs(1800)
+        );
+
+        let config = parse_merged_config(&json!({ "warming": true }), &mut diagnostics);
+        assert!(config.warming.enabled);
+        assert!(config.warming.prompt.is_none());
+
+        let config = parse_merged_config(&json!({ "warming": false }), &mut diagnostics);
+        assert!(!config.warming.enabled);
+
+        let config = parse_merged_config(
+            &json!({
+                "warming": { "prompt": "ping", "interval": "90s", "duration": "2h" }
+            }),
+            &mut diagnostics,
+        );
+        assert!(config.warming.enabled, "an object turns warming on");
+        assert_eq!(config.warming.prompt.as_deref(), Some("ping"));
+        assert_eq!(config.warming.interval_secs, Some(90));
+        assert_eq!(config.warming.duration_secs, 7200);
+        assert!(diagnostics.warnings.is_empty());
+    }
+
+    #[test]
+    fn warming_accepts_auto_and_plain_seconds() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        let config = parse_merged_config(
+            &json!({ "warming": { "interval": "auto", "duration": 600 } }),
+            &mut diagnostics,
+        );
+        assert!(
+            config.warming.interval_secs.is_none(),
+            "auto keeps the default"
+        );
+        assert_eq!(
+            config.warming.interval(),
+            std::time::Duration::from_secs(240)
+        );
+        assert_eq!(config.warming.duration_secs, 600);
+        assert!(diagnostics.warnings.is_empty());
+    }
+
+    #[test]
+    fn warming_rejects_an_unreadable_duration() {
+        let mut diagnostics = ConfigDiagnostics::default();
+        parse_merged_config(
+            &json!({ "warming": { "duration": "soon" } }),
+            &mut diagnostics,
+        );
+        assert!(diagnostics
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("warming.duration")));
     }
 
     #[test]

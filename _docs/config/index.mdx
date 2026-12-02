@@ -171,6 +171,34 @@ MCP tools are checked like any other tool, but crabcode follows opencode's behav
 
 The repeated-call guard now counts only *consecutive* identical calls. Any different call resets the count, and an explicit `permission.doom_loop` rule still governs it in both modes.
 
+## Warming
+
+A provider drops a prompt-cache entry after a minute or two without a request, so the first turn after a pause pays full price for the whole prefix: system prompt, tool schemas, and the memory's view. Warming keeps that prefix cached by re-sending the last request of the session you are working in with a short keep-alive question.
+
+It is **off by default**: each ping is a real model call.
+
+```jsonc title="crabcode.jsonc"
+{
+  // true/false, or an object (an object turns it on)
+  "warming": {
+    "prompt": "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
+    "interval": "auto",
+    "duration": "30m",
+  },
+}
+```
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `prompt` | the keep-alive sentence above | what the ping asks; keep it short |
+| `interval` | `"auto"` | `auto` is 4 minutes, a little under the five minutes most explicit caches last; `"90s"`, `"4m"`, `"1h"` also work, as do plain seconds |
+| `duration` | `"30m"` | how long pings keep going after the last real request |
+| `enabled` | `true` when the object is present | lets one object carry settings while the whole block is switched off |
+
+A ping is skipped while anything is streaming, and only the session a turn was started in is warmed: subagent requests and compaction calls never take over the warm slot. The ping copies the request byte for byte, so the provider sees the same prefix; only the keep-alive sentence is new.
+
+What it buys, measured on the 2026-12-02 gateway log (`deepseek-v4.1-flash` via opencode-go: input $0.15/M, cache read $0.003/M, output $0.60/M): a 280k-token prefix costs $0.042 fresh and $0.0008 cached, so one idle-induced cold turn costs about as much as 50 warm ones. A ping at a 280k prefix costs ~$0.001.
+
 ## Agents
 
 crabcode builds one runtime agent registry from built-in agents, OpenCode markdown agent files, and JSON config. Built-ins include `build`, `plan`, `explore`, and `general`.
