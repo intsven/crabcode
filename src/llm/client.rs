@@ -2215,6 +2215,19 @@ fn is_transport_or_request_error(err: &str) -> bool {
         || lower.contains("http error: error sending request")
 }
 
+/// Per-chunk relay tracing, off unless `CRABCODE_RELAY_TRACE` is set.
+///
+/// One line per streamed chunk is 87% of the session log by count — a reasoning
+/// model emits tens of thousands per turn. Every line formats, takes the ring
+/// mutex and the session tag, and queues a write while a turn streams; measured
+/// on this machine the app log reached 219 MB in one session, and that volume of
+/// formatting and disk is felt as stutter while typing during a turn. The
+/// per-request summaries stay at info, so diagnosis is one variable away.
+fn relay_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CRABCODE_RELAY_TRACE").is_some())
+}
+
 async fn relay_stream_to_sender(
     stream: &mut LanguageModelStream,
     cancel_token: &CancellationToken,
@@ -2266,7 +2279,9 @@ async fn relay_stream_to_sender(
                 stats.text_chars += text.len();
                 stats.record_text(text.len(), elapsed_ms);
                 *token_count += estimate_tokens(&text);
-                crate::emit_log!("[RELAY] Text chunk ({} chars)", text.len());
+                if relay_trace_enabled() {
+                    crate::emit_log!("[RELAY] Text chunk ({} chars)", text.len());
+                }
                 let _ = sender.send(crate::llm::ChunkMessage::Text(text));
             }
             ChunkType::Reasoning(reasoning) => {
@@ -2275,7 +2290,9 @@ async fn relay_stream_to_sender(
                 stats.reasoning_chunks += 1;
                 stats.reasoning_chars += reasoning.len();
                 *token_count += estimate_tokens(&reasoning);
-                crate::emit_log!("[RELAY] Reasoning chunk ({} chars)", reasoning.len());
+                if relay_trace_enabled() {
+                    crate::emit_log!("[RELAY] Reasoning chunk ({} chars)", reasoning.len());
+                }
                 let _ = sender.send(crate::llm::ChunkMessage::Reasoning(reasoning));
             }
             ChunkType::ReasoningItem(_) => {
@@ -2289,24 +2306,28 @@ async fn relay_stream_to_sender(
                 stats.tool_call_bytes += tool_call.len();
                 let info = tool_call_log_info(&tool_call);
                 stats.record_tool_call(&info, elapsed_ms);
-                crate::emit_log!(
-                    "[RELAY] ToolCall chunk received names={} ids={} arg_chars={} arg_done_chars={} bytes={}",
-                    info.names_label(),
-                    info.ids_label(),
-                    info.argument_chars,
-                    info.arguments_done_chars,
-                    tool_call.len(),
-                );
+                if relay_trace_enabled() {
+                    crate::emit_log!(
+                        "[RELAY] ToolCall chunk received names={} ids={} arg_chars={} arg_done_chars={} bytes={}",
+                        info.names_label(),
+                        info.ids_label(),
+                        info.argument_chars,
+                        info.arguments_done_chars,
+                        tool_call.len(),
+                    );
+                }
             }
             ChunkType::ProviderToolCall(payload) => {
                 let elapsed_ms = start_time.elapsed().as_millis();
                 stats.record_chunk("ProviderToolCall", elapsed_ms);
                 stats.tool_call_chunks += 1;
                 stats.tool_call_bytes += payload.len();
-                crate::emit_log!(
-                    "[RELAY] ProviderToolCall chunk received bytes={}",
-                    payload.len()
-                );
+                if relay_trace_enabled() {
+                    crate::emit_log!(
+                        "[RELAY] ProviderToolCall chunk received bytes={}",
+                        payload.len()
+                    );
+                }
                 let (calls, result) = provider_tool_call_ui_events(&payload);
                 if !calls.is_empty() {
                     let _ = sender.send(crate::llm::ChunkMessage::ToolCalls(calls));
@@ -2368,25 +2389,31 @@ async fn relay_stream_to_sender(
                 let elapsed_ms = start_time.elapsed().as_millis();
                 stats.record_chunk("AssistantMessagePhase", elapsed_ms);
                 stats.record_assistant_phase(phase);
-                crate::emit_log!("[RELAY] AssistantMessagePhase chunk phase={phase:?}");
+                if relay_trace_enabled() {
+                    crate::emit_log!("[RELAY] AssistantMessagePhase chunk phase={phase:?}");
+                }
             }
             ChunkType::Metadata(message) => {
                 let elapsed_ms = start_time.elapsed().as_millis();
                 stats.record_chunk("Metadata", elapsed_ms);
                 stats.record_metadata(&message);
-                crate::emit_log!("[RELAY] Metadata {}", message);
+                if relay_trace_enabled() {
+                    crate::emit_log!("[RELAY] Metadata {}", message);
+                }
             }
             ChunkType::Usage(usage) => {
                 let elapsed_ms = start_time.elapsed().as_millis();
                 stats.record_chunk("Usage", elapsed_ms);
                 stream_usage = Some(stream_usage.unwrap_or_default().saturating_add(usage));
-                crate::emit_log!(
-                    "[RELAY] Usage input={} output={} cache_read={} cache_write={}",
-                    usage.input,
-                    usage.output,
-                    usage.cache_read,
-                    usage.cache_write,
-                );
+                if relay_trace_enabled() {
+                    crate::emit_log!(
+                        "[RELAY] Usage input={} output={} cache_read={} cache_write={}",
+                        usage.input,
+                        usage.output,
+                        usage.cache_read,
+                        usage.cache_write,
+                    );
+                }
                 let _ = sender.send(crate::llm::ChunkMessage::Usage(usage));
             }
             ChunkType::Retry(status) => {
@@ -2404,11 +2431,13 @@ async fn relay_stream_to_sender(
             ChunkType::StreamRollback { text, reasoning } => {
                 let rolled_back_tokens = estimate_tokens(&text) + estimate_tokens(&reasoning);
                 *token_count = token_count.saturating_sub(rolled_back_tokens);
-                crate::emit_log!(
-                    "[RELAY] StreamRollback text_chars={} reasoning_chars={}",
-                    text.len(),
-                    reasoning.len(),
-                );
+                if relay_trace_enabled() {
+                    crate::emit_log!(
+                        "[RELAY] StreamRollback text_chars={} reasoning_chars={}",
+                        text.len(),
+                        reasoning.len(),
+                    );
+                }
                 let _ = sender.send(crate::llm::ChunkMessage::StreamRollback { text, reasoning });
             }
             ChunkType::Warning(message) => {
@@ -2421,7 +2450,9 @@ async fn relay_stream_to_sender(
                 let elapsed_ms = start_time.elapsed().as_millis();
                 stats.record_chunk("Start", elapsed_ms);
                 stats.start_chunks += 1;
-                crate::emit_log!("[RELAY] Start chunk received");
+                if relay_trace_enabled() {
+                    crate::emit_log!("[RELAY] Start chunk received");
+                }
             }
             ChunkType::RetryableFailure(retry_error) => {
                 let elapsed_ms = start_time.elapsed().as_millis();
